@@ -1,0 +1,4715 @@
+/**
+ * 力扣学习计划（CC GUI 插件）。
+ *
+ * 登录：落盘 scripts/login.mjs + mini-ws.mjs → exec:node 起 Chrome CDP 取 cookie。
+ * 数据：plugin_http_request → https://leetcode.cn/graphql/
+ * AI：ctx.agent.start 生成题解；不做自动提交。
+ */
+
+// ---- 以下由 src/lib/*.mjs 与共用库 内联生成 ----
+// ---- src/lib/graphql.mjs ----
+/** GraphQL 查询与变量校验（纯函数，可单测）。 */
+
+const PROGRESS_TYPES = Object.freeze(["ON_GOING", "HISTORY"]);
+
+const Q_USER_STATUS = `query{userStatus{isSignedIn username isPremium isVerified avatar}}`;
+
+const Q_MY_PLANS = `query GetMyStudyPlan($progressType: PlanUserProgressTypeEnum!, $offset: Int!, $limit: Int!) {
+  studyPlanV2UserProgresses(progressType: $progressType, offset: $offset, limit: $limit) {
+    hasMore
+    total
+    planUserProgresses {
+      id
+      plan { slug name questionNum premiumOnly onGoing highlight cover }
+      finishedQuestionNum
+      startedAt
+      latestSubmissionAt
+      allCompletedAt
+      quittedAt
+      nextQuestionInfo {
+        inPremiumSubgroup
+        nextQuestion { id questionFrontendId title titleSlug translatedTitle }
+      }
+    }
+  }
+}`;
+
+// 不要写 award：它是对象类型 MedalNode，必须带子选择，
+// 裸写字段会 400「Field "award" of type "MedalNode" must have a sub selection」。
+// 注意注释只能写在这里，不能写进模板字符串——GraphQL 的注释符是 `#` 不是 `//`，
+// 写进去会被当成语法字符，服务器回「Syntax Error GraphQL Unexpected character」。
+const Q_PLAN_DETAIL = `query($planSlug: String!) {
+  studyPlanV2Detail(planSlug: $planSlug) {
+    slug name highlight description premiumOnly
+    planSubGroups {
+      slug name questionNum premiumOnly
+      questions {
+        titleSlug title translatedTitle questionFrontendId
+        difficulty
+        status
+        topicTags { name nameTranslated slug }
+      }
+    }
+  }
+}`;
+
+const Q_QUESTION = `query getQuestionDetail($titleSlug: String!) {
+  question(titleSlug: $titleSlug) {
+    questionId title translatedTitle difficulty
+    content translatedContent
+    codeSnippets { lang langSlug code }
+    sampleTestCase exampleTestcases
+    metaData
+    enableRunCode stats likes dislikes
+    topicTags { name nameTranslated slug }
+  }
+}`;
+
+function assertProgressType(progressType) {
+  if (!PROGRESS_TYPES.includes(progressType)) {
+    throw new Error("invalid progressType: " + progressType + "（仅 ON_GOING / HISTORY）");
+  }
+  return progressType;
+}
+
+function buildMyPlansBody(progressType, offset = 0, limit = 20) {
+  return {
+    query: Q_MY_PLANS,
+    variables: {
+      progressType: assertProgressType(progressType),
+      offset: Math.max(0, Number(offset) || 0),
+      limit: Math.min(50, Math.max(1, Number(limit) || 20)),
+    },
+  };
+}
+
+function buildPlanDetailBody(planSlug) {
+  const slug = String(planSlug || "").trim();
+  if (!slug) throw new Error("planSlug 不能为空");
+  return { query: Q_PLAN_DETAIL, variables: { planSlug: slug } };
+}
+
+function buildQuestionBody(titleSlug) {
+  const slug = String(titleSlug || "").trim();
+  if (!slug) throw new Error("titleSlug 不能为空");
+  return { query: Q_QUESTION, variables: { titleSlug: slug } };
+}
+
+function buildUserStatusBody() {
+  return { query: Q_USER_STATUS };
+}
+
+/**
+ * 解析 GraphQL 响应；接口变更时给出明确文案。
+ * @returns {{ ok: true, data: object } | { ok: false, kind: string, message: string }}
+ */
+function parseGraphqlJson(raw) {
+  let json;
+  try {
+    json = typeof raw === "string" ? JSON.parse(raw) : raw;
+  } catch {
+    return { ok: false, kind: "parse", message: "力扣返回了无法解析的内容" };
+  }
+  if (!json || typeof json !== "object") {
+    return { ok: false, kind: "parse", message: "力扣返回为空" };
+  }
+  if (Array.isArray(json.errors) && json.errors.length) {
+    const msg = String((json.errors[0] && json.errors[0].message) || "GraphQL 错误");
+    if (/invalid value|Unknown type|Cannot query field|Field .* doesn't exist/i.test(msg)) {
+      return { ok: false, kind: "schema", message: "接口可能已变更：" + msg.slice(0, 120) };
+    }
+    return { ok: false, kind: "graphql", message: msg.slice(0, 160) };
+  }
+  return { ok: true, data: json.data || {} };
+}
+
+// ---- src/lib/cookie.mjs ----
+/** Cookie 解析与组装（纯函数）。 */
+
+/**
+ * 从 Cookie 头或 `name=value; ...` 串里取指定字段。
+ */
+function pickCookie(header, name) {
+  const src = String(header || "");
+  const re = new RegExp("(?:^|;\\s*)" + name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "=([^;]*)");
+  const m = src.match(re);
+  return m ? decodeURIComponent(m[1].trim()) : "";
+}
+
+function extractSession(header) {
+  return pickCookie(header, "LEETCODE_SESSION");
+}
+
+function extractCsrf(header) {
+  return pickCookie(header, "csrftoken");
+}
+
+/**
+ * 用 session + csrf 拼请求 Cookie 头。已有完整 header 时优先原样返回。
+ */
+function buildCookieHeader(auth) {
+  if (!auth || typeof auth !== "object") return "";
+  if (auth.cookieHeader && String(auth.cookieHeader).includes("LEETCODE_SESSION=")) {
+    return String(auth.cookieHeader);
+  }
+  const parts = [];
+  if (auth.session) parts.push("LEETCODE_SESSION=" + auth.session);
+  if (auth.csrf) parts.push("csrftoken=" + auth.csrf);
+  return parts.join("; ");
+}
+
+function authFromStatus(status) {
+  if (!status || !status.ok) return null;
+  const session = String(status.session || "").trim();
+  if (!session) return null;
+  return {
+    session,
+    csrf: String(status.csrf || "").trim(),
+    cookieHeader: String(status.cookieHeader || "").trim() || buildCookieHeader({ session, csrf: status.csrf }),
+    username: String(status.username || "").trim(),
+  };
+}
+
+function isAuthShape(v) {
+  return Boolean(v && typeof v === "object" && typeof v.session === "string" && v.session.length > 0);
+}
+
+// ---- src/lib/progress.mjs ----
+/** 学习计划进度计算与列表归一化。 */
+
+function progressPercent(finished, total) {
+  const f = Math.max(0, Number(finished) || 0);
+  const t = Math.max(0, Number(total) || 0);
+  if (t <= 0) return 0;
+  return Math.min(100, Math.round((f / t) * 100));
+}
+
+function progressLabel(finished, total) {
+  const f = Math.max(0, Number(finished) || 0);
+  const t = Math.max(0, Number(total) || 0);
+  return f + "/" + t;
+}
+
+/**
+ * 归一化 studyPlanV2UserProgresses 一项。
+ */
+function normalisePlanProgress(row) {
+  if (!row || typeof row !== "object") return null;
+  const plan = row.plan && typeof row.plan === "object" ? row.plan : {};
+  const slug = String(plan.slug || "").trim();
+  if (!slug) return null;
+  const next = row.nextQuestionInfo && row.nextQuestionInfo.nextQuestion;
+  return {
+    id: String(row.id || slug),
+    slug,
+    name: String(plan.name || slug),
+    questionNum: Number(plan.questionNum) || 0,
+    premiumOnly: Boolean(plan.premiumOnly),
+    finishedQuestionNum: Number(row.finishedQuestionNum) || 0,
+    startedAt: row.startedAt || null,
+    latestSubmissionAt: row.latestSubmissionAt || null,
+    allCompletedAt: row.allCompletedAt || null,
+    quittedAt: row.quittedAt || null,
+    nextQuestion: next
+      ? {
+          titleSlug: String(next.titleSlug || ""),
+          title: String(next.translatedTitle || next.title || next.titleSlug || ""),
+          questionFrontendId: String(next.questionFrontendId || ""),
+        }
+      : null,
+  };
+}
+
+function normalisePlanList(payload) {
+  if (payload == null) return { total: 0, hasMore: false, items: [], signedOut: true };
+  const rows = Array.isArray(payload.planUserProgresses) ? payload.planUserProgresses : [];
+  const items = [];
+  for (const row of rows) {
+    const n = normalisePlanProgress(row);
+    if (n) items.push(n);
+  }
+  return {
+    total: typeof payload.total === "number" ? payload.total : items.length,
+    hasMore: Boolean(payload.hasMore),
+    items,
+    signedOut: false,
+  };
+}
+
+function countByStatus(questions) {
+  const out = { TO_DO: 0, PAST_SOLVED: 0, other: 0 };
+  for (const q of questions || []) {
+    const s = q && q.status;
+    if (s === "TO_DO") out.TO_DO += 1;
+    else if (s === "PAST_SOLVED") out.PAST_SOLVED += 1;
+    else out.other += 1;
+  }
+  return out;
+}
+
+function filterQuestions(questions, opts) {
+  const o = opts || {};
+  const kw = String(o.keyword || "")
+    .trim()
+    .toLowerCase();
+  const status = o.status || "ALL";
+  const difficulty = o.difficulty || "ALL";
+  return (questions || []).filter((q) => {
+    if (!q) return false;
+    if (status !== "ALL" && q.status !== status) return false;
+    if (difficulty !== "ALL" && q.difficulty !== difficulty) return false;
+    if (!kw) return true;
+    const hay = [q.titleSlug, q.title, q.translatedTitle, q.questionFrontendId]
+      .map((x) => String(x || "").toLowerCase())
+      .join(" ");
+    return hay.includes(kw);
+  });
+}
+
+function flattenPlanQuestions(detail) {
+  const groups = (detail && detail.planSubGroups) || [];
+  const out = [];
+  for (const g of groups) {
+    const gSlug = g && g.slug ? g.slug : "";
+    const gName = g && g.name ? g.name : gSlug;
+    for (const q of (g && g.questions) || []) {
+      out.push({
+        ...q,
+        groupSlug: gSlug,
+        groupName: gName,
+      });
+    }
+  }
+  return out;
+}
+
+// ---- src/lib/html-md.mjs ----
+/**
+ * 题面 HTML → Markdown（轻量），以及安全链接校验。
+ * 不用 DOM / innerHTML：只做字符串变换，再交给共用包 markdown 渲染。
+ */
+
+const BLOCK_TAGS = /^(p|div|section|article|h[1-6]|li|tr|blockquote|pre|ul|ol|table|br|hr)$/i;
+
+function safeHref(href) {
+  const s = String(href || "").trim();
+  if (/^https?:\/\//i.test(s)) return s;
+  return "";
+}
+
+function decodeEntities(s) {
+  return String(s || "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/&#(\d+);/g, (_, n) => {
+      const code = Number(n);
+      return code > 0 && code < 0x110000 ? String.fromCodePoint(code) : "";
+    });
+}
+
+function stripTags(html) {
+  return decodeEntities(String(html || "").replace(/<[^>]+>/g, ""));
+}
+
+/**
+ * 把力扣题面 HTML 收成 Markdown。覆盖常见标签；未知标签剥掉。
+ */
+function htmlToMarkdown(html) {
+  let s = String(html || "");
+  if (!s.trim()) return "";
+
+  // 脚本/样式整段丢掉
+  s = s.replace(/<script[\s\S]*?<\/script>/gi, "");
+  s = s.replace(/<style[\s\S]*?<\/style>/gi, "");
+
+  // 代码块
+  s = s.replace(/<pre[^>]*>\s*<code[^>]*>([\s\S]*?)<\/code>\s*<\/pre>/gi, (_, code) => {
+    return "\n```\n" + stripTags(code).replace(/\n$/, "") + "\n```\n";
+  });
+  s = s.replace(/<pre[^>]*>([\s\S]*?)<\/pre>/gi, (_, code) => {
+    return "\n```\n" + stripTags(code).replace(/\n$/, "") + "\n```\n";
+  });
+
+  // 行内代码
+  s = s.replace(/<code[^>]*>([\s\S]*?)<\/code>/gi, (_, code) => "`" + stripTags(code) + "`");
+
+  // 标题
+  s = s.replace(/<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/gi, (_, level, inner) => {
+    return "\n" + "#".repeat(Number(level)) + " " + stripTags(inner).trim() + "\n";
+  });
+
+  // 粗体/斜体
+  s = s.replace(/<(strong|b)[^>]*>([\s\S]*?)<\/\1>/gi, (_, _t, inner) => "**" + stripTags(inner) + "**");
+  s = s.replace(/<(em|i)[^>]*>([\s\S]*?)<\/\1>/gi, (_, _t, inner) => "*" + stripTags(inner) + "*");
+
+  // 链接：只放行 http(s)
+  s = s.replace(/<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_, href, inner) => {
+    const safe = safeHref(href);
+    const text = stripTags(inner).trim() || safe;
+    return safe ? "[" + text + "](" + safe + ")" : text;
+  });
+
+  // 列表
+  s = s.replace(/<li[^>]*>([\s\S]*?)<\/li>/gi, (_, inner) => "- " + stripTags(inner).trim() + "\n");
+  s = s.replace(/<\/?(ul|ol)[^>]*>/gi, "\n");
+
+  // 图片 → 纯文本说明（不拉远程）
+  s = s.replace(/<img\b[^>]*alt\s*=\s*["']([^"']*)["'][^>]*>/gi, (_, alt) => (alt ? "[图片: " + alt + "]" : "[图片]"));
+  s = s.replace(/<img\b[^>]*>/gi, "[图片]");
+
+  // 换行与段落
+  s = s.replace(/<br\s*\/?>/gi, "\n");
+  s = s.replace(/<\/p>/gi, "\n\n");
+  s = s.replace(/<p[^>]*>/gi, "");
+  s = s.replace(/<\/div>/gi, "\n");
+  s = s.replace(/<div[^>]*>/gi, "");
+  s = s.replace(/<hr\s*\/?>/gi, "\n---\n");
+
+  // 表格简化成纯文本行
+  s = s.replace(/<\/tr>/gi, "\n");
+  s = s.replace(/<\/(td|th)>/gi, " | ");
+  s = s.replace(/<(td|th|tr|table|thead|tbody)[^>]*>/gi, "");
+
+  // 清掉剩余标签
+  s = s.replace(/<\/?[a-zA-Z][^>]*>/g, "");
+  s = decodeEntities(s);
+
+  // 压缩多余空行
+  s = s.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  return s;
+}
+
+/** 给测试用：判断一段 HTML 里是否还有危险标签残留意图（粗检）。 */
+function looksLikeRawHtml(s) {
+  return /<\s*(script|iframe|object|embed)\b/i.test(String(s || ""));
+}
+
+export { BLOCK_TAGS };
+
+// ---- src/lib/prompt.mjs ----
+/** AI 解题 prompt 拼装。 */
+
+const LANG_HINT = {
+  cpp: "C++",
+  java: "Java",
+  python3: "Python3",
+  python: "Python",
+  javascript: "JavaScript",
+  typescript: "TypeScript",
+  csharp: "C#",
+  go: "Go",
+  golang: "Go",
+  rust: "Rust",
+};
+
+function langLabel(slug) {
+  const key = String(slug || "").toLowerCase();
+  return LANG_HINT[key] || slug || "代码";
+}
+
+/**
+ * @param {object} opts
+ * @param {string} opts.title
+ * @param {string} opts.titleSlug
+ * @param {string} opts.difficulty
+ * @param {string} opts.contentMd  已转成 Markdown 的题面
+ * @param {string} opts.langSlug
+ * @param {string} opts.template
+ * @param {string} [opts.sampleTestCase]
+ */
+function buildSolvePrompt(opts) {
+  const o = opts || {};
+  const title = String(o.title || o.titleSlug || "题目").trim();
+  const slug = String(o.titleSlug || "").trim();
+  const diff = String(o.difficulty || "").trim();
+  const lang = langLabel(o.langSlug);
+  const content = String(o.contentMd || "").trim() || "（题面为空）";
+  const template = String(o.template || "").trim();
+  const sample = String(o.sampleTestCase || "").trim();
+
+  const parts = [];
+  parts.push("请解答力扣题目「" + title + "」" + (slug ? "（" + slug + "）" : "") + "。");
+  if (diff) parts.push("难度：" + diff + "。");
+  parts.push("目标语言：" + lang + "。");
+  parts.push("");
+  parts.push("## 题面");
+  parts.push(content);
+  if (sample) {
+    parts.push("");
+    parts.push("## 示例输入");
+    parts.push("```");
+    parts.push(sample);
+    parts.push("```");
+  }
+  if (template) {
+    parts.push("");
+    parts.push("## 代码模板（请在此基础上填写完整可提交代码）");
+    parts.push("```" + String(o.langSlug || "").toLowerCase());
+    parts.push(template);
+    parts.push("```");
+  }
+  parts.push("");
+  parts.push("## 要求");
+  parts.push("1. 先用简短中文说明思路与复杂度。");
+  parts.push("2. 再给出完整可运行代码（不要省略关键逻辑）。");
+  parts.push("3. 不要提交到力扣；只在回复里给出代码。");
+  return parts.join("\n");
+}
+
+/** 从 AI 回复里尽量抽出第一段代码块，便于「复制代码」。 */
+function extractFirstCodeBlock(text) {
+  const src = String(text || "");
+  const m = src.match(/```[a-zA-Z0-9_+-]*\r?\n([\s\S]*?)```/);
+  return m ? m[1].replace(/\s+$/, "") : "";
+}
+
+function solutionFileName(titleSlug, langSlug) {
+  const slug = String(titleSlug || "solution")
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]+/g, "-") || "solution";
+  const extMap = {
+    cpp: "cpp",
+    java: "java",
+    python3: "py",
+    python: "py",
+    javascript: "js",
+    typescript: "ts",
+    csharp: "cs",
+    go: "go",
+    golang: "go",
+    rust: "rs",
+  };
+  const ext = extMap[String(langSlug || "").toLowerCase()] || "txt";
+  return slug + "." + ext;
+}
+
+// ---- src/lib/judge.mjs ----
+/**
+ * 力扣判题（运行测试用例 / 提交）——与 vsc-leetcode-cli 同一套 REST 三端点：
+ *
+ *   运行：POST /problems/{slug}/interpret_solution/  → { interpret_id, interpret_expected_id? }
+ *   提交：POST /problems/{slug}/submit/             → { submission_id }
+ *   查询：GET  /submissions/detail/{id}/check/       → { state: "PENDING"|"STARTED"|"SUCCESS", ... }
+ *
+ * 本文件只放纯函数：地址拼接、请求体构造、结果归一化、轮询节奏。
+ * 真正发请求与等待在 main.head.js 里做，这样这些逻辑能被单测钉住。
+ */
+
+const JUDGE_LANG_SLUGS = Object.freeze({
+  python3: "python3",
+  java: "java",
+  cpp: "cpp",
+  javascript: "javascript",
+  typescript: "typescript",
+  golang: "go",
+  rust: "rust",
+  csharp: "csharp",
+});
+
+/** 轮询节奏：力扣判题通常 1～3 秒出结果，前几次问得勤一点。 */
+const CHECK_INTERVAL_MS = 1200;
+const CHECK_MAX_TRIES = 30;
+
+function judgeUrl(kind, slug, id) {
+  // check 端点只认判题 id，跟 slug 无关——所以 slug 的校验必须放在分支里，
+  // 不能提到最前面，否则「查询判题结果」会被误判成「缺少 slug」。
+  if (kind === "check") {
+    const sid = String(id == null ? "" : id).trim();
+    if (!sid) throw new Error("判题 id 不能为空");
+    return "https://leetcode.cn/submissions/detail/" + sid + "/check/";
+  }
+  const s = String(slug || "").trim();
+  if (!s) throw new Error("slug 不能为空");
+  if (kind === "test") return "https://leetcode.cn/problems/" + s + "/interpret_solution/";
+  if (kind === "submit") return "https://leetcode.cn/problems/" + s + "/submit/";
+  throw new Error("未知判题类型：" + kind);
+}
+
+/**
+ * 构造判题请求体。
+ *
+ * 与 vsc-leetcode-cli 的差异只在字段来源：它是从文件里 `@lc code=start` 之间
+ * 截代码，这里是用户在插件里直接编辑的全文。
+ *
+ * @param {"test"|"submit"} kind
+ * @param {{ questionId: number|string, lang: string, code: string, dataInput?: string }} opts
+ */
+function buildJudgeBody(kind, opts) {
+  const o = opts || {};
+  const qid = Number(o.questionId);
+  if (!Number.isFinite(qid) || qid <= 0) throw new Error("questionId 无效");
+  const lang = String(o.lang || "").trim();
+  if (!lang) throw new Error("lang 不能为空");
+  const code = String(o.code == null ? "" : o.code);
+  if (!code.trim()) throw new Error("代码不能为空");
+
+  const body = {
+    lang,
+    question_id: qid,
+    typed_code: code,
+  };
+  if (kind === "test") {
+    // data_input 是测试用例的原文（可能多行），必须原样传，不能 trim。
+    body.data_input = String(o.dataInput == null ? "" : o.dataInput);
+    body.test_mode = false;
+  } else if (kind === "submit") {
+    body.test_mode = false;
+    body.judge_type = "large";
+  } else {
+    throw new Error("未知判题类型：" + kind);
+  }
+  return body;
+}
+
+/**
+ * 从判题响应里取任务 id。
+ * 力扣中国站运行测试会给两个 id：你的输出 + 期望输出，要分开轮询。
+ */
+function parseJudgeTask(kind, payload) {
+  const p = payload && typeof payload === "object" ? payload : {};
+  if (kind === "test") {
+    const id = p.interpret_id;
+    if (!id) return null;
+    const ids = [{ type: "Actual", id: String(id) }];
+    if (p.interpret_expected_id) ids.push({ type: "Expected", id: String(p.interpret_expected_id) });
+    return ids;
+  }
+  if (kind === "submit") {
+    if (!p.submission_id) return null;
+    return [{ type: "Actual", id: String(p.submission_id) }];
+  }
+  return null;
+}
+
+/**
+ * 判题结果的归一化。
+ *
+ * 线上字段很不整齐：
+ * - 运行测试用 code_answer / expected_code_answer，提交用 code_output / expected_output
+ * - 编译错误放在 full_compile_error / compile_error 等若干 `_error` 结尾的字段里
+ * - input / last_testcase 两种都可能出现
+ *
+ * @returns {{ ok: boolean, state: string, passed: number, total: number,
+ *   runtime: string, memory: string, runtimePercentile: number|null,
+ *   memoryPercentile: number|null, answer: string, expected: string,
+ *   stdout: string, compileError: string, testcase: string, raw: object }}
+ */
+function normalizeJudgeResult(raw) {
+  const r = raw && typeof raw === "object" ? raw : {};
+  const joinLines = (v) => (Array.isArray(v) ? v.join("\n") : v == null ? "" : String(v));
+
+  const errors = Object.keys(r)
+    .filter((k) => /_error$/.test(k))
+    .map((k) => r[k])
+    .filter((v) => v && String(v).trim());
+
+  const state = String(r.status_msg || "");
+  const passed = Number(r.total_correct) || 0;
+  const total = Number(r.total_testcases) || 0;
+  const compileError = errors.length ? errors.map(String).join("\n") : "";
+
+  // 只有真的跑完、全部通过、且没有编译错误才算 ok。
+  // 注意 "Runtime Error" / "Wrong Answer" 这类都要算失败，所以还要看 state。
+  const ok =
+    r.run_success === true &&
+    !compileError &&
+    state === "Accepted" &&
+    total > 0 &&
+    passed === total;
+
+  const isTest = /[runcode|interpret]/.test(String(r.submission_id || ""));
+  const answer = isTest ? joinLines(r.code_answer) : joinLines(r.code_output);
+  const expected = isTest ? joinLines(r.expected_code_answer) : joinLines(r.expected_output);
+  const stdout = isTest ? joinLines(r.code_output) : joinLines(r.std_output);
+
+  return {
+    ok,
+    state: state || (compileError ? "Compile Error" : ""),
+    passed,
+    total,
+    runtime: String(r.status_runtime || ""),
+    memory: String(r.status_memory || ""),
+    runtimePercentile: numberOrNull(r.runtime_percentile),
+    memoryPercentile: numberOrNull(r.memory_percentile),
+    answer,
+    expected,
+    stdout,
+    compileError,
+    testcase: joinLines(r.input != null ? r.input : r.last_testcase),
+    raw: r,
+  };
+}
+
+function numberOrNull(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/**
+ * 这一次判题响应该继续等，还是结束。
+ * @returns {"done"|"wait"|"fail"}
+ */
+function judgeTick(payload) {
+  const p = payload && typeof payload === "object" ? payload : null;
+  if (!p) return "fail";
+  const state = String(p.state || "").toUpperCase();
+  if (state === "SUCCESS") return "done";
+  // PENDING / STARTED / 空 都继续等
+  if (state === "" || state === "PENDING" || state === "STARTED") return "wait";
+  return "fail";
+}
+
+/**
+ * 力扣对提交频率有限制：HTTP 200，但 body.error 里说 "too soon"。
+ * 这不是失败，是让等一会儿再试。
+ */
+function isTooSoon(payload) {
+  const p = payload && typeof payload === "object" ? payload : {};
+  const err = p.error != null ? String(p.error) : "";
+  return /too soon/i.test(err);
+}
+
+// ---- ccgui-plugin-shared/feedback.mjs ----
+/**
+ * 反馈渠道的纯函数层：正文归一化、Issue 链接拼装、请求体收敛、响应文案。
+ *
+ * 全部离线可测。网络与 UI 在 main.head.js 里，这一层只回答「发什么」和
+ * 「回什么」，方便把隐私边界钉死在测试里：请求体只允许五个字段。
+ */
+
+/** 正文上限。再长就不是一条反馈，而是一篇文档了。 */
+const TEXT_LIMIT = 1000;
+
+/**
+ * 收敛用户输入：去控制字符、统一换行、折叠连续空行与行尾空白、限长。
+ * 保留大小写、中文、emoji 与**换行**——用户最常贴的就是报错日志，
+ * 压成一行后堆栈就没法看了。
+ *
+ * @param {unknown} raw
+ * @returns {string}
+ */
+function normaliseFeedbackText(raw) {
+  return String(raw === undefined || raw === null ? "" : raw)
+    // 先统一换行，再剥控制字符（保留 \n）。制表符换成空格——堆栈缩进有用。
+    .replace(/\r\n?/g, "\n")
+    .replace(/\t/g, " ")
+    .replace(/[\u0000-\u0009\u000b-\u001f\u007f�]/g, "")
+    // 只去行尾空白与整段的首尾空白。**正文内行首缩进要留着**：
+    // 报错堆栈靠它对齐，去掉后 `at fetchTrending` 就和日志正文混在一起了。
+    .replace(/[ \t]+$/gm, "")
+    .replace(/^[ \t]+/, "")
+    // 三个以上连续换行压成两个（一段空行），既保留分段又不留大片空白。
+    .replace(/\n{3,}/g, "\n\n")
+    // 首尾空行去掉。
+    .replace(/^\n+|\n+$/g, "")
+    .slice(0, TEXT_LIMIT)
+    .replace(/[ \t\n]+$/, "");
+}
+
+/**
+ * GitHub 新建 Issue 的预填链接。
+ *
+ * 用预填而不是直接调 API：API 要 PAT，PAT 写进插件源码等于公开。预填链接
+ * 只依赖用户浏览器里已有的登录态，插件一行网络代码都不用写。
+ *
+ * @param {{repo: string, pluginName: string, text: string, pluginVersion: string, hostVersion: string}} o
+ * @returns {string}
+ */
+function buildIssueUrl(o) {
+  const text = normaliseFeedbackText(o.text);
+  const body = [
+    text || "_（请在这里描述问题或建议）_",
+    "",
+    "---",
+    "插件：" + String(o.pluginName || "") + " " + String(o.pluginVersion || ""),
+    "CC GUI：" + String(o.hostVersion || ""),
+  ].join("\n");
+  const q = new URLSearchParams({
+    title: "[反馈] " + String(o.pluginName || ""),
+    body,
+  });
+  return "https://github.com/" + String(o.repo || "") + "/issues/new?" + q.toString();
+}
+
+/** 请求体允许的字段。白名单而非黑名单：漏传字段比误传路径好。 */
+const PAYLOAD_FIELDS = ["text", "pluginId", "pluginVersion", "hostVersion", "ts"];
+
+/**
+ * 组装发往中转的请求体，只保留白名单字段。
+ *
+ * @param {object} o
+ * @returns {{text: string, pluginId: string, pluginVersion: string, hostVersion: string, ts: number}}
+ */
+function buildFeedbackPayload(o) {
+  const src = {
+    text: normaliseFeedbackText(o.text),
+    pluginId: String(o.pluginId || ""),
+    pluginVersion: String(o.pluginVersion || ""),
+    hostVersion: String(o.hostVersion || ""),
+    ts: Number(o.now) || Date.now(),
+  };
+  const out = {};
+  for (const k of PAYLOAD_FIELDS) out[k] = src[k];
+  return out;
+}
+
+function parseJson(body) {
+  if (typeof body !== "string" || !body) return null;
+  try {
+    const v = JSON.parse(body);
+    return v && typeof v === "object" ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 把服务端给的额度字段收敛成 `number | null`。
+ *
+ * **别用 `Number.isFinite(Number(v))`**：`Number(null)` 与 `Number("")` 都是 0，
+ * 于是「中转没带这个字段」会被读成「今天 0 条额度」，界面就对刚发送成功的
+ * 用户说「今天的额度已用完」。这里只认真正的数字与非空数字字符串。
+ *
+ * @param {unknown} v
+ * @returns {number|null}
+ */
+function quotaCount(v) {
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  if (typeof v === "string") {
+    if (!v.trim()) return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+/**
+ * 发送成功后更新界面上的剩余额度。
+ *
+ * 服务端回传的额度优先（顺手纠正「暂时连不上」）；没给就按本地旧值自减
+ * 一条，旧值也没有就原样保留。纯函数，单测钉住「别把 null 读成 0」。
+ *
+ * @param {{remaining?: number, dailyLimit?: number, offline?: boolean}|null} prev
+ * @param {unknown} fromServer 服务端回传的 remaining
+ * @returns {object|null}
+ */
+function nextQuota(prev, fromServer) {
+  const n = quotaCount(fromServer);
+  const fallback = normalizeFallback(prev);
+  if (n !== null) {
+    return { remaining: n, dailyLimit: (prev && prev.dailyLimit) || 1, fallbackRemaining: fallback };
+  }
+  const prevRemaining = prev && typeof prev.remaining === "number" ? prev.remaining : null;
+  if (prevRemaining === null) return prev;
+  return {
+    remaining: Math.max(0, prevRemaining - 1),
+    dailyLimit: prev.dailyLimit || 1,
+    fallbackRemaining: fallback,
+  };
+}
+
+/** 兜底额度字段的收敛：不是数字就当未知（null），避免 NaN 漏到界面。 */
+function normalizeFallback(prev) {
+  const v = quotaCount(prev && prev.fallbackRemaining);
+  return v === null ? null : Math.max(0, v);
+}
+
+/**
+ * 把一次中转响应翻译成界面文案。
+ *
+ * 一条原则：**永远给出「你还能做什么」**。反馈发不出去不是用户的错，
+ * 所以每条失败文案都要么说清原因，要么指向还能走的路（GitHub Issue）。
+ * 泛泛一句「发送失败」等于让用户卡死在这里。
+ *
+ * @param {{status?: number, body?: string, error?: Error}} r
+ * @returns {{ok: boolean, kind: string, message: string, remaining: number|null}}
+ */
+function describeFeedbackResult(r) {
+  if (r && r.error) {
+    const raw = String(r.error.message || r.error);
+    if (/timed?\s*out|timeout|ETIMEDOUT/i.test(raw)) {
+      return {
+        ok: false,
+        kind: "timeout",
+        message: "发送超时。中转可能被网络挡住，可改用 GitHub Issue 反馈",
+        remaining: null,
+      };
+    }
+    if (/network:|permission|授权/i.test(raw)) {
+      return { ok: false, kind: "denied", message: "网络权限未生效，请重新安装插件", remaining: null };
+    }
+    // DNS 污染、代理没开、防火墙——国内最常见的三种，用户能分不清，
+    // 但「检查网络或代理」这句对他们是有用的动作。
+    return {
+      ok: false,
+      kind: "network",
+      message: "连不上反馈服务，请检查网络或代理，也可改用 GitHub Issue 反馈",
+      remaining: null,
+    };
+  }
+
+  const status = Number(r && r.status) || 0;
+  const data = parseJson(r && r.body);
+  const remaining = data ? quotaCount(data.remaining) : null;
+  const code = data && typeof data.error === "string" ? data.error : "";
+
+  if (status >= 200 && status < 300) {
+    // 成功响应必须带 ok:true。只看状态码会把运营商劫持页、登录门户、
+    // 代理错误页（都会返回 200）当成「已发送」——用户以为发出去了，
+    // 实际什么都没有。
+    if (!data || data.ok !== true) {
+      return {
+        ok: false,
+        kind: "garbled",
+        message: "反馈服务返回了无法识别的内容，可能被网络拦截，可改用 GitHub Issue 反馈",
+        remaining: null,
+      };
+    }
+    return { ok: true, kind: "sent", message: "反馈已发送，谢谢", remaining };
+  }
+
+  if (status === 429) {
+    // kind 由 Worker 给出：
+    //   burst    = 兜底池的 10 分钟窗口撞了（本插件仍在 48h 冷却里）
+    //   cooldown = 本插件 48h 冷却中，且兜底池也空了
+    // 分不清按 cooldown 说——让人等十分钟比让人白等一天更糟。
+    const burst = data && data.kind === "burst";
+    return {
+      ok: false,
+      kind: "rate_limited",
+      message: burst
+        ? "发得太快了，稍等几分钟再试，或改用 GitHub Issue 反馈"
+        : "这个插件每 48 小时只能提交 1 条反馈，可稍后再来，或改用 GitHub Issue 反馈",
+      // burst 时兜底池其实还有剩；剩余额度由服务端回传，没给才写 0。
+      remaining: burst ? remaining : 0,
+    };
+  }
+
+  if (status === 413) {
+    return { ok: false, kind: "invalid", message: "反馈内容太长了，请缩短后重试", remaining };
+  }
+
+  if (status === 400) {
+    // 400 的几种原因要分开说：empty_text 是用户没写，unknown_plugin 是
+    // 版本错位，叫用户去「缩短内容」是把他引到错的方向。
+    if (code === "unknown_plugin") {
+      return {
+        ok: false,
+        kind: "invalid",
+        message: "中转不认识这个插件版本，请更新插件，或改用 GitHub Issue 反馈",
+        remaining,
+      };
+    }
+    if (code === "empty_text") {
+      return { ok: false, kind: "invalid", message: "反馈内容是空的，写点内容再发", remaining };
+    }
+    return { ok: false, kind: "invalid", message: "反馈内容不合要求，请缩短后重试", remaining };
+  }
+
+  if (status === 502 || status === 503 || status === 500) {
+    return {
+      ok: false,
+      kind: "http",
+      // 502 = 发不出邮件、503 = KV 不可用、500 = 中转内部错误。
+      // 三种都是中转那边的事，用户唯一能做的是稍后再试或换 Issue。
+      message: "中转暂时不可用，稍后再试，或改用 GitHub Issue 反馈",
+      remaining,
+    };
+  }
+
+  if (status === 0) {
+    // 请求根本没拿到响应：和网络错误一样处理，别把 "HTTP 0" 甩给用户。
+    return {
+      ok: false,
+      kind: "network",
+      message: "连不上反馈服务，请检查网络或代理，也可改用 GitHub Issue 反馈",
+      remaining: null,
+    };
+  }
+
+  return {
+    ok: false,
+    kind: "http",
+    message: "发送失败（HTTP " + status + "），可改用 GitHub Issue 反馈",
+    remaining,
+  };
+}
+
+/**
+ * 额度提示文案。查不到额度时也要给一句话，不能空着。
+ *
+ * 额度口径是「本插件每 48 小时 1 条 + 每 IP 每天共享兜底 3 条」，所以
+ * 要区分三种状态：
+ *   - `{offline: true}`：请求失败（网络/代理/中转挂了）。说「额度有限」
+ *     会把网络故障说成用户在刷屏，把他引到错误的方向。
+ *   - remaining=1：本插件现在能发。
+ *   - remaining=0：本插件在 48 小时冷却里；若 fallbackRemaining>0，仍可
+ *     借共享兜底发出去，文案要说清，别让用户以为彻底没戏。
+ *
+ * @param {{remaining?: number, dailyLimit?: number, fallbackRemaining?: number, offline?: boolean}|null} quota
+ * @returns {{remaining: number|null, message: string, canRetry?: boolean}}
+ */
+function describeQuota(quota) {
+  if (quota && quota.offline) {
+    return { remaining: null, message: "暂时连不上反馈服务，发送时再试", canRetry: true };
+  }
+  // Number(null) === 0、Number("") === 0：不显式挡掉，脏数据会被读成「0 条」，
+  // 界面就说「今天的额度已用完」。先用「是不是数字」把它挡在这一层。
+  const raw = quota ? quota.remaining : undefined;
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    return { remaining: null, message: "额度有限，请勿刷屏", canRetry: true };
+  }
+  const remaining = Math.max(0, raw);
+  const fallback = quotaCount(quota ? quota.fallbackRemaining : undefined);
+  if (remaining > 0) {
+    return { remaining, message: "每个插件每两天可提交 1 条反馈", canRetry: false };
+  }
+  if (fallback !== null && fallback > 0) {
+    return {
+      remaining: 0,
+      message: "本插件额度已用，仍可借共享额度再发 " + fallback + " 条",
+      canRetry: false,
+    };
+  }
+  return { remaining: 0, message: "本插件的反馈额度已用完，48 小时后再来", canRetry: true };
+}
+
+// ---- ccgui-plugin-shared/feedback-net.mjs ----
+/**
+ * 反馈渠道的网络层：`send` 发一条反馈，`quota` 查今天还剩几条。
+ *
+ * 用工厂而不是两个裸函数，是为了让「插件身份」只能从一处来：`pluginId`
+ * 同时决定请求体里的 pluginId 和 User-Agent 前缀，不可能出现「体里是 A、
+ * UA 里是 B」的错位。宿主版本也只在这里读一次。
+ *
+ * 这一层只做「发什么、怎么发、回什么」的搬运；文案全部交给
+ * describeFeedbackResult / describeQuota，隐私边界由 buildFeedbackPayload
+ * 的白名单钉住。
+ */
+
+/**
+ * 给 promise 加超时。超时抛 `Error("<label> timeout")`，
+ * describeFeedbackResult 靠这个字符串识别超时。
+ *
+ * 名字带 `fbNet` 前缀：库文件会和 main.head.js 拼进同一作用域，
+ * 那边已经有一个给工作区登记与解读用的顶层 withTimeout，重名不是覆盖
+ * 而是整个模块语法错误（build.mjs 的顶层重名自检会直接拦住）。
+ *
+ * @template T
+ * @param {Promise<T>} promise
+ * @param {number} ms
+ * @param {string} label
+ * @returns {Promise<T>}
+ */
+function fbNetTimeout(promise, ms, label) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(label + " timeout")), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
+ * 宿主版本。老版本宿主可能没有这一项，取不到就留空——不能因此发不出反馈。
+ *
+ * @param {object} ctx
+ * @returns {string}
+ */
+function fbNetHostVersion(ctx) {
+  try {
+    return ctx && ctx.host && typeof ctx.host.appVersion === "string" ? ctx.host.appVersion : "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * 建一整套反馈网络调用。
+ *
+ * @param {object} ctx 插件上下文（要用 ctx.bridge / ctx.version / ctx.host）
+ * @param {{endpoint: string, pluginId: string, timeoutMs?: number}} opts
+ *   endpoint 必须与 manifest 的 `network:<host>` 一致，否则宿主会拒。
+ * @returns {{send: (text: string) => Promise<object>, quota: () => Promise<object|null>}}
+ */
+function createFeedbackNet(ctx, opts) {
+  const endpoint = String(opts.endpoint || "").replace(/\/+$/, "");
+  const pluginId = String(opts.pluginId || "");
+  const timeoutMs = Number(opts.timeoutMs) || 15000;
+  const userAgent = () => "ccgui-" + pluginId + "/" + ctx.version;
+
+  /**
+   * 发一条反馈。返回值就是 describeFeedbackResult 的结果，界面直接渲染。
+   *
+   * 不做连接层重试：反馈是 POST，重试会把同一条内容发两遍——用户看到
+   * 「发送失败」再点一次，比静默重复更可控。
+   *
+   * @param {string} text
+   * @returns {Promise<object>}
+   */
+  async function send(text) {
+    const payload = buildFeedbackPayload({
+      text,
+      pluginId,
+      pluginVersion: ctx.version,
+      hostVersion: fbNetHostVersion(ctx),
+    });
+    try {
+      const res = await fbNetTimeout(
+        ctx.bridge.invoke("plugin_http_request", {
+          method: "POST",
+          url: endpoint + "/feedback",
+          headers: { "Content-Type": "application/json", "User-Agent": userAgent() },
+          body: JSON.stringify(payload),
+        }),
+        timeoutMs,
+        "feedback",
+      );
+      return describeFeedbackResult({ status: Number(res && res.status) || 0, body: res && res.body });
+    } catch (error) {
+      return describeFeedbackResult({ error });
+    }
+  }
+
+  /**
+   * 查本插件当前的额度。失败时返回 `{offline: true}`——额度查不到不能挡住
+   * 发反馈，但要让界面知道「是连不上」而不是「额度紧张」，两句话说给用户
+   * 听的意思完全不同。
+   *
+   * 必须带 `?pluginId=`：冷却按插件区分，不带的话服务端只能回乐观值。
+   *
+   * @returns {Promise<{remaining: number, dailyLimit: number, fallbackRemaining?: number}|{offline: true}|null>}
+   */
+  async function quota() {
+    try {
+      const res = await fbNetTimeout(
+        ctx.bridge.invoke("plugin_http_request", {
+          method: "GET",
+          url: endpoint + "/quota?pluginId=" + encodeURIComponent(pluginId),
+          headers: { "User-Agent": userAgent() },
+          body: null,
+        }),
+        timeoutMs,
+        "quota",
+      );
+      const status = Number(res && res.status) || 0;
+      if (!(status >= 200 && status < 300)) return { offline: true };
+      const body = res && typeof res.body === "string" ? res.body : "";
+      // 劫持页、登录门户都返回 200 + HTML：JSON.parse 会抛，被外层 catch 接住，
+      // 与「请求失败」同样按连不上处理——不需要单独再判一次。
+      const data = body ? JSON.parse(body) : null;
+      // 用 quotaCount 而不是 Number.isFinite(Number(...))：后者把 null/"" 读成 0，
+      // 界面会说「额度已用完」。
+      const remaining = data ? quotaCount(data.remaining) : null;
+      if (remaining === null) return null;
+      const fallback = data ? quotaCount(data.fallbackRemaining) : null;
+      const out = { remaining, dailyLimit: Number(data.dailyLimit) || 1 };
+      if (fallback !== null) out.fallbackRemaining = Math.max(0, fallback);
+      return out;
+    } catch {
+      return { offline: true };
+    }
+  }
+
+  return { send, quota };
+}
+
+// ---- ccgui-plugin-shared/feedback-ui.mjs ----
+/**
+ * 反馈区的行为层：状态、提交、额度、Issue 链接全在这里，四个插件共用。
+ *
+ * 为什么分成「行为 + 渲染」两步而不是一个组件：
+ * - 每日热点 / 工作志 / 斜杠面板有 CSS 文件，类名各有前缀（gt- / wl- / sp-）；
+ * - CLI 安装检测整套 UI 用内联 style，根本没有 CSS 文件。
+ *
+ * 所以这里只输出「长得一样」的元素树，类名与样式类由调用方传进来；
+ * 内联 style 的那个插件可以只用 useFeedbackForm、自己写渲染。
+ *
+ * 逻辑部分原本在四个插件里各抄一份，而重复的恰好是最容易写错的那几段：
+ * sendingRef 挡双击、成功后只清「这次发出去的那段」、额度不能被 null 读成 0。
+ * 这些行为现在由 test/feedback-ui.test.mjs 逐个钉住。
+ *
+ * 依赖 feedback.mjs 的纯函数。内联进 main.js 后两者在同一作用域；
+ * 单测里通过这条 import 直接解析。build.mjs 会剥掉这行 import。
+ */
+
+
+/**
+ * 反馈区的状态与动作。
+ *
+ * @param {{useState: Function, useRef: Function, useEffect: Function}} R React 子系统
+ *   （插件里是 ctx.react，测试里是假 React 的 api）。
+ * @param {object} opts
+ * @param {string} opts.repo           Issue 落到哪个仓库（owner/name）。
+ * @param {string} opts.pluginName     Issue 标题里的插件中文名。
+ * @param {string} opts.pluginVersion  写进请求体与 Issue 的插件版本。
+ * @param {string} [opts.hostVersion]  CC GUI 版本，取不到就留空。
+ * @param {(text: string) => Promise<object>} opts.send
+ * @param {() => Promise<object|null>} opts.quota
+ * @returns {object} 状态 + 动作 + `render(h, styleOpts)`
+ */
+function useFeedbackForm(R, opts) {
+  const textState = R.useState("");
+  const text = textState[0];
+  const setText = textState[1];
+  // "" -> "sending" -> "sent"/"error"
+  const sendState = R.useState("");
+  const sendStatus = sendState[0];
+  const setSendStatus = sendState[1];
+  const resultState = R.useState(null);
+  const result = resultState[0];
+  const setResult = resultState[1];
+  const quotaState = R.useState(null);
+  const quota = quotaState[0];
+  const setQuota = quotaState[1];
+  // 「只在挂载时查一次额度」的标志。用 ref 而不是 state：它只在 effect
+  // 里读写，不该触发重渲染。
+  const quotaTried = R.useRef(false);
+  // 同步的在途标志。canSend 是渲染时的闭包值，同一 tick 内两次触发都会
+  // 读到旧的 sendStatus=""，只在状态里防不住双击。
+  const sendingRef = R.useRef(false);
+
+  // 查不到就保持 {canRetry:true}，UI 说明是「连不上」而不是「额度紧张」
+  // ——两句话对用户的意思完全不同。
+  async function loadQuota() {
+    const q = await opts.quota();
+    setQuota(q);
+    return q;
+  }
+
+  R.useEffect(() => {
+    if (quotaTried.current) return;
+    quotaTried.current = true;
+    void loadQuota();
+    // 只在挂载时查一次；之后由「重试」按钮或发送结果更新。
+  }, []);
+
+  const trimmed = normaliseFeedbackText(text);
+  const canSend = trimmed.length > 0 && sendStatus !== "sending";
+
+  const issueUrl = buildIssueUrl({
+    repo: opts.repo,
+    pluginName: opts.pluginName,
+    text: trimmed,
+    pluginVersion: opts.pluginVersion,
+    hostVersion: opts.hostVersion || "",
+  });
+
+  async function submit() {
+    // sendingRef 是同步的：同一 tick 内两次触发都会读到 true，挡住双击。
+    // sendStatus 要等重渲染才更新，靠它挡不住。
+    if (!canSend || sendingRef.current) return;
+    sendingRef.current = true;
+    const submitted = trimmed;
+    setSendStatus("sending");
+    setResult(null);
+
+    let r;
+    try {
+      r = await opts.send(submitted);
+    } finally {
+      sendingRef.current = false;
+    }
+
+    setSendStatus(r.ok ? "sent" : "error");
+    setResult(r);
+    // 失败时正文原样留着：用户重打一遍比什么都糟。
+    if (!r.ok) return;
+
+    // 只清掉「这次发出去的那段」。发送期间用户可能又敲了内容（那几个请求
+    // 往返里 textarea 没禁用），直接清空会把他新写的也抹掉。
+    setText((cur) => (cur === submitted ? "" : cur));
+
+    // 额度优先用服务端回传的真实值。查额度时失败了也不要紧——成功响应里
+    // 带了 remaining，正好顺手把「暂时连不上」纠正过来。没有回传就自减一格。
+    setQuota((prev) => nextQuota(prev, r.remaining));
+  }
+
+  /** 正文变化。重新输入等于开了一条新反馈，上一条的回执（成功或失败）都该撤掉。 */
+  function changeText(value) {
+    setText(value);
+    if (sendStatus !== "sending") {
+      setSendStatus("");
+      setResult(null);
+    }
+  }
+
+  const quotaText = describeQuota(quota);
+  const statusText =
+    sendStatus === "sending" ? "发送中…" : result ? result.message : "";
+  // 成功时正文被清空，按钮会变成不可点的死按钮。若文案还停在「发送反馈」，
+  // 用户看到的就是「点了没反应」——回执必须落在按钮自己身上。
+  const sendLabel =
+    sendStatus === "sending" ? "发送中…" : sendStatus === "sent" ? "已发送" : "发送反馈";
+
+  /**
+   * 渲染成元素树。
+   *
+   * @param {Function} h createElement
+   * @param {object} [style]
+   * @param {string} [style.prefix]      类名前缀，如 "gt"；产出 `${prefix}-feedback-*`
+   * @param {number} [style.rows]        正文框行数
+   * @param {string} [style.variant]     "section"（带 section 外壳）或 "bare"
+   * @param {object} [style.classes]     各插件的样式类：input / primaryBtn /
+   *   secondaryBtn / hint / note / linkBtn。缺省为空。
+   */
+  function render(h, style) {
+    const s = style || {};
+    const prefix = s.prefix || "fb";
+    const rows = s.rows || 5;
+    const c = s.classes || {};
+    // 统一样式钩子（行为稳定、可被任何插件套）与各插件自己的样式类
+    // （决定长什么样）拼在一起。两者都要，缺了哪一半都不行。
+    const cls = (name, extra) => {
+      const own = prefix + "-feedback-" + name;
+      return extra ? own + " " + extra : own;
+    };
+    const join = (a, b) => (a && b ? a + " " + b : a || b || "");
+
+    const head =
+      s.variant === "section"
+        ? h(
+            "div",
+            { className: prefix + "-section-label" },
+            h("h2", null, "反馈"),
+            h("p", null, "遇到问题或想提建议，两种方式任选其一。"),
+          )
+        : null;
+
+    const body = [
+      h("textarea", {
+        className: cls("text", c.input),
+        value: text,
+        rows: rows,
+        maxLength: TEXT_LIMIT,
+        placeholder: "描述问题或建议…（最多 " + TEXT_LIMIT + " 字）",
+        spellCheck: false,
+        "aria-label": "反馈正文",
+        onChange: (e) => changeText(e.target.value),
+      }),
+      h(
+        "div",
+        { className: cls("row") },
+        h("span", { className: cls("count", c.hint) }, text.length + " / " + TEXT_LIMIT),
+        h(
+          "span",
+          { className: cls("quota", c.hint) },
+          quotaText.message,
+          // 额度查不到 / 用完了都给一条重试路径，否则用户只能重开设置页。
+          quotaText.canRetry
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  className: cls("quota-retry", c.linkBtn),
+                  disabled: sendStatus === "sending",
+                  onClick: () => void loadQuota(),
+                },
+                "重试",
+              )
+            : null,
+        ),
+      ),
+      h(
+        "div",
+        { className: cls("actions") },
+        h(
+          "a",
+          {
+            className: join(
+              cls("issue", c.secondaryBtn),
+              // 正文为空时 Issue 链接仍可点，但看起来不该和「能发」时一样重。
+              // 判断口径必须与 canSend 一致，所以这里用同一个 trimmed，
+              // 不能让调用方自己再算一遍（那样两边迟早漂开）。
+              trimmed ? "" : c.muted || "",
+            ),
+            href: issueUrl,
+            target: "_blank",
+            rel: "noreferrer noopener",
+            title: "在浏览器里打开预填好的 Issue 页面",
+          },
+          "通过 GitHub 提 Issue",
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            className: cls("send", c.primaryBtn) + (sendStatus === "sent" ? " " + cls("sent") : ""),
+            disabled: !canSend,
+            onClick: () => void submit(),
+          },
+          sendLabel,
+        ),
+      ),
+      statusText
+        ? h(
+            "p",
+            {
+              className:
+                cls("status", c.note) +
+                (sendStatus === "sent" ? " is-ok" : "") +
+                (sendStatus === "error" ? " is-bad" : ""),
+              role: "status",
+              "aria-live": "polite",
+            },
+            statusText,
+          )
+        : null,
+      h(
+        "p",
+        { className: c.hint || "" },
+        "发送的内容只有这段文字、插件版本与 CC GUI 版本。不含会话、代码或本机路径。",
+      ),
+    ].filter(Boolean);
+
+    if (s.variant === "section") {
+      return h(
+        "section",
+        { className: prefix + "-section" },
+        head,
+        h("div", { className: prefix + "-section-panel" }, body),
+      );
+    }
+    return h("div", { className: prefix + "-feedback" }, body);
+  }
+
+  return {
+    text,
+    setText: changeText,
+    sendStatus,
+    result,
+    quota,
+    quotaText,
+    canSend,
+    submit,
+    retryQuota: loadQuota,
+    issueUrl,
+    statusText,
+    sendLabel,
+    render,
+  };
+}
+
+// ---- ccgui-plugin-shared/markdown.mjs ----
+/**
+ * 解读正文用的 Markdown 子集解析。纯函数，输出的是「节点描述」而不是
+ * HTML —— 渲染端自己把它们变成元素，避免把模型的输出当 HTML 执行。
+ *
+ * 覆盖模型最常写的那几种：标题、段落、有序/无序列表（含缩进层级）、
+ * GFM 表格、代码块、行内代码、粗体、斜体、删除线、链接、引用、分隔线。
+ *
+ * 流式输入的容错是硬要求：解读是一个字一个字推过来的，任何时刻都可能停在
+ * `**粗`、`| a | b`（分隔行还没来）、``` 未闭合这种半截状态。所以：
+ * - 未闭合的行内标记按原文输出，不吞字符；
+ * - 未闭合的代码块一直吃到末尾；
+ * - 没有分隔行的表格行当普通段落。
+ */
+
+/** 行内标记。顺序即优先级：`**` 必须先于 `*`，否则粗体会被切成两个斜体。
+ * 这里存的是不带 g 的「模板」：带 g 的正则 lastIndex 是实例状态，而 parseInline
+ * 会递归，内层一重置就会把外层循环卡在原地。每次调用自己造实例。 */
+const INLINE_RE = /(\*\*[^*\n]+\*\*|__[^_\n]+__|`[^`\n]+`|~~[^~\n]+~~|\[[^\]\n]+\]\([^)\s]+\)|\*[^*\n]+\*)/;
+
+/** 链接只放行 http(s)。其他协议（javascript:、file:）一律降级成文字。
+ * 名字带 md 前缀：这个文件会被内联进 main.js 顶层作用域，和插件里的
+ * safeHref（给仓库链接用）重名就会直接语法错误。 */
+function safeMdHref(href) {
+  return /^https?:\/\//i.test(href) ? href : "";
+}
+
+/**
+ * 把一行切成行内节点。
+ *
+ * 强调类标记（strong/em/del）的内容会递归解析：模型很爱写
+ * `**\`owner/repo\`**` 这种「粗体包代码」，不递归的话反引号会原样显示出来。
+ * 强调标记本身不嵌套（`*a **b** c*` 会先命中内层的 `**b**`），这是有意的
+ * 简化：解读正文里几乎不会出现，换来的是流式输入下不会卡死。递归只往
+ * 「非强调」的行内标记里走，层数限死 2 层。
+ *
+ * 正则每次调用都要新造实例：带 g 的正则 lastIndex 是实例状态，递归共用一个
+ * 就会被内层重置，外层 exec 原地打转。
+ *
+ * @param {string} text
+ * @param {number} [depth]
+ * @returns {Array<{t: string, v: string, href?: string, children?: Array<object>}>}
+ */
+function parseInline(text, depth = 0) {
+  const src = String(text == null ? "" : text);
+  const out = [];
+  let last = 0;
+  let m;
+  // 递归解析强调内容时不能和外层共用同一个带 g 的正则实例。
+  const re = new RegExp(INLINE_RE.source, "g");
+  while ((m = re.exec(src))) {
+    if (m.index > last) out.push({ t: "text", v: src.slice(last, m.index) });
+    const tok = m[0];
+    const wrap = (t) => {
+      const inner = tok.slice(t === "em" ? 1 : 2, t === "em" ? -1 : -2);
+      const node = { t: t, v: inner };
+      if (depth < 2) node.children = parseInline(inner, depth + 1);
+      return node;
+    };
+    if (tok.startsWith("**")) {
+      out.push(wrap("strong"));
+    } else if (tok.startsWith("__")) {
+      out.push(wrap("strong"));
+    } else if (tok.startsWith("`")) {
+      out.push({ t: "code", v: tok.slice(1, -1) });
+    } else if (tok.startsWith("~~")) {
+      out.push(wrap("del"));
+    } else if (tok.startsWith("[")) {
+      const link = /^\[([^\]\n]+)\]\(([^)\s]+)\)$/.exec(tok);
+      const href = link ? safeMdHref(link[2]) : "";
+      if (link && href) out.push({ t: "link", v: link[1], href: href });
+      else out.push({ t: "text", v: tok });
+    } else {
+      out.push(wrap("em"));
+    }
+    last = m.index + tok.length;
+  }
+  if (last < src.length) out.push({ t: "text", v: src.slice(last) });
+  return out;
+}
+
+/* ---- 表格与列表的识别 ---- */
+
+const FENCE_RE = /^\s*(```|~~~)\s*([^\s`]*)\s*$/;
+const HEADING_RE = /^\s{0,3}(#{1,6})\s+(.*)$/;
+const HR_RE = /^\s{0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/;
+const QUOTE_RE = /^\s{0,3}>\s?(.*)$/;
+const UL_RE = /^(\s*)[-*+]\s+(.*)$/;
+const OL_RE = /^(\s*)\d+[.)]\s+(.*)$/;
+const TABLE_DIV_RE = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
+
+function hasPipe(line) {
+  return String(line || "").indexOf("|") >= 0;
+}
+
+/** 表头行 + `|---|` 分隔行；只有表头行时不算表格。 */
+function isTableStart(lines, i) {
+  return i + 1 < lines.length && hasPipe(lines[i]) && hasPipe(lines[i + 1]) && TABLE_DIV_RE.test(lines[i + 1]);
+}
+
+function splitRow(raw) {
+  let s = String(raw || "").trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|")) s = s.slice(0, -1);
+  // 手写扫描而不是 split(/(?<!\\)\|/)：lookbehind 在老版本 Chromium 上不支持，
+  // 宿主的内置内核版本不在我们控制范围内。`\|` 是单元格内的转义竖线。
+  const cells = [];
+  let buf = "";
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch === "\\" && s[i + 1] === "|") {
+      buf += "|";
+      i += 1;
+      continue;
+    }
+    if (ch === "|") {
+      cells.push(buf.trim());
+      buf = "";
+      continue;
+    }
+    buf += ch;
+  }
+  cells.push(buf.trim());
+  return cells;
+}
+
+function cellAlign(spec) {
+  const s = String(spec || "").trim();
+  const left = s.startsWith(":");
+  const right = s.endsWith(":");
+  if (left && right) return "center";
+  if (right) return "right";
+  if (left) return "left";
+  return "";
+}
+
+/** 缩进换算成层级：两个空格或一个 Tab 算一级，最多 4 级（再深也没人看）。 */
+function depthOf(indent) {
+  const expanded = String(indent || "").replace(/\t/g, "  ").length;
+  return Math.min(4, Math.floor(expanded / 2));
+}
+
+/** 块级元素是否从这里开始；段落收集到这些行就停。 */
+function startsBlock(lines, i) {
+  const line = lines[i];
+  return (
+    FENCE_RE.test(line) ||
+    HEADING_RE.test(line) ||
+    HR_RE.test(line) ||
+    QUOTE_RE.test(line) ||
+    UL_RE.test(line) ||
+    OL_RE.test(line) ||
+    isTableStart(lines, i)
+  );
+}
+
+/**
+ * @param {string} text 模型输出的 Markdown
+ * @returns {Array<object>} 块节点数组，结构见文件头注释
+ */
+function parseMarkdown(text) {
+  const lines = String(text == null ? "" : text).replace(/\r\n?/g, "\n").split("\n");
+  const out = [];
+  let i = 0;
+  let list = null;
+
+  const flushList = () => {
+    if (!list) return;
+    out.push(list);
+    list = null;
+  };
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    const fence = FENCE_RE.exec(line);
+    if (fence) {
+      flushList();
+      const marker = fence[1];
+      const lang = fence[2] || "";
+      const buf = [];
+      i += 1;
+      // 闭合行只要以同样的围栏开头即可（```js 和 ``` 都算）
+      while (i < lines.length && lines[i].trim().indexOf(marker) !== 0) {
+        buf.push(lines[i]);
+        i += 1;
+      }
+      // 未闭合时（流式中途）i 会停在末尾，代码原样输出，不丢内容
+      if (i < lines.length) i += 1;
+      out.push({ type: "code", lang: lang, text: buf.join("\n") });
+      continue;
+    }
+
+    if (isTableStart(lines, i)) {
+      flushList();
+      const head = splitRow(line).map(parseInline);
+      const align = splitRow(lines[i + 1]).map(cellAlign);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim() && hasPipe(lines[i]) && !startsBlock(lines, i)) {
+        const cells = splitRow(lines[i]);
+        // 列数按表头补齐/截断：模型偶尔少写一格，不能让整行错位
+        const row = [];
+        for (let c = 0; c < head.length; c += 1) row.push(parseInline(cells[c] == null ? "" : cells[c]));
+        rows.push(row);
+        i += 1;
+      }
+      out.push({ type: "table", align: align, head: head, rows: rows });
+      continue;
+    }
+
+    const heading = HEADING_RE.exec(line);
+    if (heading) {
+      flushList();
+      out.push({ type: "heading", level: Math.min(6, heading[1].length), inlines: parseInline(heading[2]) });
+      i += 1;
+      continue;
+    }
+
+    if (HR_RE.test(line)) {
+      flushList();
+      out.push({ type: "hr" });
+      i += 1;
+      continue;
+    }
+
+    if (QUOTE_RE.test(line)) {
+      flushList();
+      const buf = [];
+      while (i < lines.length) {
+        const q = QUOTE_RE.exec(lines[i]);
+        if (!q) break;
+        buf.push(q[1]);
+        i += 1;
+      }
+      out.push({ type: "quote", inlines: parseInline(buf.join(" ")) });
+      continue;
+    }
+
+    const ul = UL_RE.exec(line);
+    const ol = OL_RE.exec(line);
+    if (ul || ol) {
+      const type = ul ? "ul" : "ol";
+      // 有序/无序切换或缩进回退都要重开一个列表：混在一个 <ul> 里会全变成圆点
+      if (!list || list.type !== type || list.depth !== depthOf((ul || ol)[1])) {
+        flushList();
+        list = { type: type, depth: depthOf((ul || ol)[1]), items: [] };
+      }
+      list.items.push({ inlines: parseInline((ul || ol)[2]), depth: depthOf((ul || ol)[1]) });
+      i += 1;
+      continue;
+    }
+
+    if (!line.trim()) {
+      flushList();
+      i += 1;
+      continue;
+    }
+
+    flushList();
+    const buf = [line];
+    i += 1;
+    while (i < lines.length && lines[i].trim() && !startsBlock(lines, i)) {
+      buf.push(lines[i]);
+      i += 1;
+    }
+    out.push({ type: "paragraph", inlines: parseInline(buf.join(" ")) });
+  }
+
+  flushList();
+  return out;
+}
+
+// ---- ccgui-plugin-shared/markdown-view.mjs ----
+/**
+ * 把 markdown.mjs 的块节点渲染成元素。
+ *
+ * 解析与渲染分开的理由：worklog 与 github-trending 共用解析器，但渲染出来
+ * 的类名与可交互节点不同——worklog 要把会话短 ID 变成可点的按钮，trending
+ * 不需要。所以解析层是纯函数，渲染层接一个 `extraInline` 钩子。
+ *
+ * 全程不拼 HTML 字符串：模型输出属于不可信内容，只当文本处理。
+ */
+
+
+/**
+ * 解析结果缓存。流式输出时每个 delta 都会重渲染整棵报告树，而解析要扫全文；
+ * 内容没变（别处 set 触发的重渲染）就不该再解析一遍。
+ */
+const mdCache = new Map();
+const MD_CACHE_LIMIT = 4;
+
+/**
+ * @param {string} text
+ * @returns {Array<object>} 块节点；相同输入返回同一个数组引用
+ */
+function markdownBlocks(text) {
+  const src = String(text || "");
+  const hit = mdCache.get(src);
+  if (hit) {
+    // 命中后挪到队尾：Map 保持插入序，删第一个就是删最久没用的。
+    mdCache.delete(src);
+    mdCache.set(src, hit);
+    return hit;
+  }
+  const blocks = parseMarkdown(src);
+  mdCache.set(src, blocks);
+  while (mdCache.size > MD_CACHE_LIMIT) mdCache.delete(mdCache.keys().next().value);
+  return blocks;
+}
+
+/**
+ * 行内节点 → 元素。
+ *
+ * @param {Function} h createElement
+ * @param {Array<object>} inlines parseMarkdown 产出的行内节点
+ * @param {string} keyBase
+ * @param {string} codeClass 行内代码的类名（各插件前缀不同）
+ * @param {(text: string, keyBase: string, h: Function) => Array|null} [textHook]
+ *   纯文本节点的改写机会。返回数组就用它（可以拆成多个节点），返回 null
+ *   就按普通文字输出。worklog 用它把会话短 ID 变成可点按钮。
+ */
+function inlineNodes(h, inlines, keyBase, codeClass, textHook) {
+  return (inlines || []).map((n, i) => {
+    const key = keyBase + "i" + i;
+    if (n.children) {
+      return h(n.t === "strong" ? "strong" : n.t === "em" ? "em" : "del", { key },
+        inlineNodes(h, n.children, key + "_", codeClass, textHook));
+    }
+    if (n.t === "text" && typeof textHook === "function") {
+      const got = textHook(n.v, key, h);
+      if (got) return got;
+    }
+    if (n.t === "strong") return h("strong", { key }, n.v);
+    if (n.t === "em") return h("em", { key }, n.v);
+    if (n.t === "del") return h("del", { key }, n.v);
+    if (n.t === "code") return h("code", { key, className: codeClass || "" }, n.v);
+    if (n.t === "link") {
+      return h("a", { key, href: n.href, target: "_blank", rel: "noreferrer noopener" }, n.v);
+    }
+    return n.v;
+  });
+}
+
+/**
+ * 渲染整份 Markdown。
+ *
+ * @param {Function} h createElement
+ * @param {string} text
+ * @param {object} [opts]
+ * @param {string} [opts.prefix] 类名前缀，如 "wl"；产出 `${prefix}-md-*`
+ * @param {(text: string, keyBase: string, h: Function) => Array|null} [opts.extraInline]
+ *   纯文本节点的改写钩子。返回数组就用它（可以拆成多个节点），返回 null
+ *   就走默认输出。worklog 用它把会话短 ID 变成可点按钮。
+ * @returns {Array|null} 元素数组
+ */
+function renderMarkdown(h, text, opts) {
+  const o = opts || {};
+  const prefix = o.prefix || "md";
+  const codeClass = prefix + "-md-code";
+  const blocks = markdownBlocks(text);
+  const inline = (inlines, keyBase) =>
+    inlineNodes(h, inlines, keyBase, codeClass, o.extraInline);
+
+  return blocks.map((b, i) => {
+    const key = prefix + "md" + i;
+    if (b.type === "heading") {
+      return h("h" + b.level, { key, className: prefix + "-md-h" + b.level }, inline(b.inlines, key));
+    }
+    if (b.type === "paragraph") {
+      return h("p", { key, className: prefix + "-md-p" }, inline(b.inlines, key));
+    }
+    if (b.type === "hr") return h("hr", { key, className: prefix + "-md-hr" });
+    if (b.type === "quote") {
+      return h("blockquote", { key, className: prefix + "-md-quote" }, inline(b.inlines, key));
+    }
+    if (b.type === "code") {
+      return h(
+        "pre",
+        { key, className: prefix + "-md-pre" },
+        h("code", { className: b.lang ? "language-" + b.lang : "" }, b.text),
+      );
+    }
+    if (b.type === "ul" || b.type === "ol") {
+      return h(
+        b.type,
+        {
+          key,
+          className: prefix + "-md-list",
+          // 解析器在缩进变化时重开一个列表（混在一个 <ul> 里会全变圆点），
+          // 所以层级信息落在块本身的 depth 上，渲染时按它缩进。
+          style: b.depth ? { marginLeft: b.depth * 14 } : undefined,
+        },
+        b.items.map((item, j) =>
+          h(
+            "li",
+            { key: key + "li" + j },
+            inline(item.inlines, key + "li" + j),
+          ),
+        ),
+      );
+    }
+    if (b.type === "table") {
+      const cellStyle = (ci) => (b.align[ci] ? { textAlign: b.align[ci] } : undefined);
+      return h(
+        "div",
+        { key, className: prefix + "-md-table-wrap" },
+        h(
+          "table",
+          { className: prefix + "-md-table" },
+          h(
+            "thead",
+            null,
+            h(
+              "tr",
+              null,
+              b.head.map((cell, ci) =>
+                h("th", { key: key + "th" + ci, style: cellStyle(ci) }, inline(cell, key + "th" + ci)),
+              ),
+            ),
+          ),
+          h(
+            "tbody",
+            null,
+            b.rows.map((row, ri) =>
+              h(
+                "tr",
+                { key: key + "tr" + ri },
+                row.map((cell, ci) =>
+                  h(
+                    "td",
+                    { key: key + "td" + ci, style: cellStyle(ci) },
+                    inline(cell, key + "td" + ri + "_" + ci),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+    return null;
+  });
+}
+
+// ---- ccgui-plugin-shared/dropdown.mjs ----
+/**
+ * 自绘下拉菜单（不用原生 <select>）。
+ *
+ * 为什么必须自绘：Windows 下 <select> 会渲染成系统控件，和宿主完全不是一套外观。
+ *
+ * 为什么放进共用包：trending / worklog / leetcode 各写了一份，129 / 156 / 129 行，
+ * 行为一致但细节已经漂开——trending 有 ✓ 勾选和 hover 同步焦点，worklog 用的是
+ * 两套 keydown handler（菜单里方向键会失效），leetcode 用文本 "▾" 而不是 CSS 箭头。
+ * 每写一个新插件就重抄一遍，所以「下拉还有问题」反复出现。
+ *
+ * 库只产出**结构和类名**，不产出 CSS：类名固定为 `${prefix}-dd-*`，
+ * 配色由各插件自己的 token 决定（自建 token 与直接用宿主 token 两条路线并存，不强行统一）。
+ * 类名清单见 DROPDOWN_CLASS_SUFFIXES，validate-core 据此检查插件有没有把 CSS 写全。
+ */
+
+/** 下拉会产出的全部类名后缀。改这里必须同步改三个插件的 CSS。 */
+const DROPDOWN_CLASS_SUFFIXES = Object.freeze([
+  "trigger",
+  "value",
+  "caret",
+  "scrim",
+  "menu",
+  "group",
+  "item",
+  "label",
+  "check",
+  "empty",
+]);
+
+/**
+ * 浮层开合与方向。
+ *
+ * 向上弹的判断放在打开前做一次：菜单开着时再测，会把菜单自身的高度算进去。
+ */
+function useDdPopover(R) {
+  const openState = R.useState(false);
+  const upState = R.useState(false);
+  const triggerRef = R.useRef(null);
+
+  /** 打开前估一下菜单高度：下方不够且上方更宽裕时向上弹，免得被视口裁掉。 */
+  const openPopover = (estHeight) => {
+    const el = triggerRef.current;
+    let shouldUp = false;
+    if (el && typeof el.getBoundingClientRect === "function" && typeof window !== "undefined") {
+      const rect = el.getBoundingClientRect();
+      const below = (window.innerHeight || 800) - rect.bottom;
+      shouldUp = below < estHeight + 12 && rect.top > below;
+    }
+    upState[1](shouldUp);
+    openState[1](true);
+  };
+
+  return {
+    open: openState[0],
+    setOpen: openState[1],
+    up: upState[0],
+    triggerRef,
+    openPopover,
+  };
+}
+
+/**
+ * 造一个 Dropdown 组件。
+ *
+ * `getR` 是**取 React 的函数**而不是 React 本身：插件的 `appCtx` 要等 activate
+ * 才赋值，顶层写 `createDropdown(appCtx.react, ...)` 拿到的是 null。
+ *
+ * 选项形状：`{ value, label, disabled?, title?, group? }`
+ *   - `disabled` 可以是布尔值，也可以是 `isDisabled(item)` 回调——语义一样，
+ *     回调那种是给「禁用条件依赖选中值或外部状态」的调用方用的。
+ *   - `title` 会落到选项的 title 属性上，用于「仅名称 / 仅手动」这类
+ *     不看说明就看不懂的取值。
+ *   - `group` 相同的连续选项前面会插一条分组标题。
+ *
+ * @param {() => object} getR  返回 { useState, useRef, useEffect, createElement }
+ * @param {{ prefix: string }} opts  prefix 决定类名，如 "gt" → gt-dd-trigger
+ */
+function createDropdown(getR, opts) {
+  const prefix = (opts && opts.prefix) || "dd";
+  const base = prefix + "-dd";
+  const cls = (name) => base + "-" + name;
+
+  return function Dropdown(props) {
+    const R = getR();
+    const h = R.createElement;
+    const { open, setOpen, up, triggerRef, openPopover } = useDdPopover(R);
+    const focusState = R.useState(-1);
+    const focusIdx = focusState[0];
+    const setFocusIdx = focusState[1];
+    const itemRefs = R.useRef([]);
+
+    const items = Array.isArray(props.items) ? props.items : [];
+    const value = props.value == null ? "" : String(props.value);
+    const selectedIdx = items.findIndex((it) => String(it.value) === value);
+    const selected = selectedIdx >= 0 ? items[selectedIdx] : null;
+    const placeholder = props.placeholder || "请选择";
+
+    /**
+     * 统一的禁用判断。
+     *
+     * 组件里每个用到「这一项能不能选」的地方都走它，不要有的地方读
+     * `item.disabled`、有的地方调回调——两套判断迟早分叉，表现是
+     * 「灰着但能点」或「能点但方向键跳过去了」。
+     */
+    const disabledOf = (item) => {
+      if (!item) return true;
+      if (typeof props.isDisabled === "function") return Boolean(props.isDisabled(item));
+      return Boolean(item.disabled);
+    };
+
+    R.useEffect(() => {
+      if (!open) return;
+      const el = itemRefs.current[focusIdx];
+      if (el && typeof el.focus === "function") el.focus();
+    }, [open, focusIdx]);
+
+    const openMenu = () => {
+      if (props.disabled || items.length === 0) return;
+      let i = selectedIdx;
+      if (i < 0) i = items.findIndex((it) => !disabledOf(it));
+      setFocusIdx(i < 0 ? 0 : i);
+      openPopover(Math.min(260, items.length * 32 + 8));
+    };
+
+    const choose = (item) => {
+      if (!item || disabledOf(item)) return;
+      setOpen(false);
+      if (String(item.value) !== value) props.onChange(item.value);
+    };
+
+    const move = (step) => {
+      if (!items.length) return;
+      let i = focusIdx;
+      for (let n = 0; n < items.length; n += 1) {
+        i = (i + step + items.length) % items.length;
+        if (!disabledOf(items[i])) break;
+      }
+      setFocusIdx(i);
+    };
+
+    /**
+     * 键盘处理挂在**容器**上，不是 trigger 上。
+     *
+     * 菜单一打开，useEffect 会把焦点移到 option 上（option 带 tabIndex=-1），
+     * 此后按键事件从 option 冒泡到容器。只挂在 trigger 上的话，打开之后方向键、
+     * Enter 确认、Esc 关闭全部失灵——只剩鼠标能用。
+     *
+     * 容器与 trigger 不能各挂一个：同一事件会冒泡两遍，Enter 会触发两次 onChange。
+     * 所以只有一个 handler，靠 ev.target 的 className 认来源。
+     */
+    const onKeyDown = (ev) => {
+      if (props.disabled) return;
+      // 按 className 认来源，不用 triggerRef.current：ref 在假宿主/替身里
+      // 未必被赋值，一旦为 null 判断就会恒假，空格键静默失效。
+      const t = ev && ev.target;
+      const onTrigger = Boolean(
+        t && typeof t.className === "string" && t.className.split(/\s+/).includes(cls("trigger")),
+      );
+      if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+        ev.preventDefault();
+        if (!open) openMenu();
+        else move(ev.key === "ArrowDown" ? 1 : -1);
+      } else if (ev.key === "Enter") {
+        ev.preventDefault();
+        if (open) choose(items[focusIdx]);
+        else openMenu();
+      } else if (ev.key === " ") {
+        // 空格只在 trigger 上当「打开」：菜单项里按空格同理会冒泡到这里，
+        // 但那是可滚动列表，别为了这个吃掉滚动键。
+        if (onTrigger) {
+          ev.preventDefault();
+          if (open) choose(items[focusIdx]);
+          else openMenu();
+        }
+      } else if (ev.key === "Escape" && open) {
+        ev.preventDefault();
+        setOpen(false);
+        // 焦点回到触发器：菜单关上后焦点若还留在已卸载的 option 上，
+        // 浏览器会把焦点丢回 body，接着按 Tab 就得从头走一遍整页。
+        const el = triggerRef.current;
+        if (el && typeof el.focus === "function") el.focus();
+      } else if (ev.key === "Tab" && open) {
+        // 焦点会离开这个组件；scrim 是 fixed 全屏，不关掉会留下一层看不见的
+        // 遮罩继续吞点击。
+        setOpen(false);
+      }
+    };
+
+    const noItems = items.length === 0;
+
+    return h(
+      "div",
+      {
+        // className 透传：调用方常靠它做布局（`.lc-settings .lc-dd { width:100% }`）。
+        className:
+          base +
+          (props.className ? " " + props.className : "") +
+          (open ? " is-open" : "") +
+          (up ? " is-up" : ""),
+        onKeyDown,
+      },
+      h(
+        "button",
+        {
+          type: "button",
+          className: cls("trigger"),
+          ref: triggerRef,
+          // 没有选项时也禁用：点开一个空菜单只会让人以为坏了。
+          disabled: props.disabled || noItems,
+          "aria-haspopup": "listbox",
+          "aria-expanded": open,
+          onClick: () => (open ? setOpen(false) : openMenu()),
+        },
+        h(
+          "span",
+          { className: cls("value") + (selected ? "" : " is-empty") },
+          selected ? selected.label : noItems ? props.emptyText || "没有可选项" : placeholder,
+        ),
+        h("span", { className: cls("caret"), "aria-hidden": "true" }),
+      ),
+      open ? h("div", { className: cls("scrim"), onClick: () => setOpen(false) }) : null,
+      open
+        ? h(
+            "div",
+            { className: cls("menu"), role: "listbox" },
+            items.length
+              ? items.reduce((rows, item, i) => {
+                  // 分组标题：只在组名变化时插一条，且不参与键盘焦点。
+                  // 不用「值相同的项必然相邻」这种假设——按出现顺序判断，
+                  // 调用方把同组项隔开就插两条标题，那是调用方的问题，不猜。
+                  const prevGroup = i > 0 ? items[i - 1].group : undefined;
+                  if (item.group && item.group !== prevGroup) {
+                    rows.push(
+                      h("div", { key: "g:" + item.group + ":" + i, className: cls("group") }, item.group),
+                    );
+                  }
+                  const dis = disabledOf(item);
+                  rows.push(
+                    h(
+                      "div",
+                      {
+                        // value 可能重复（不同分组的同名项），带上下标才唯一。
+                        key: String(item.value) + ":" + i,
+                        ref: (el) => {
+                          itemRefs.current[i] = el;
+                        },
+                        className:
+                          cls("item") +
+                          (i === focusIdx ? " is-active" : "") +
+                          (dis ? " is-disabled" : ""),
+                        role: "option",
+                        "aria-selected": String(item.value) === value,
+                        "aria-disabled": dis ? true : undefined,
+                        // 「仅名称 / 仅手动」这类取值，不看说明判断不了，
+                        // 悬停必须给出完整含义。
+                        title: item.title || undefined,
+                        tabIndex: -1,
+                        onClick: () => choose(item),
+                        onMouseEnter: () => {
+                          if (!dis) setFocusIdx(i);
+                        },
+                      },
+                      h("span", { className: cls("label") }, item.label),
+                      h("span", { className: cls("check"), "aria-hidden": "true" }, "✓"),
+                    ),
+                  );
+                  return rows;
+                }, [])
+              : h("div", { className: cls("empty") }, props.emptyText || "没有可选项"),
+          )
+        : null,
+    );
+  };
+}
+
+
+const MINI_WS_SOURCE = "/* 极简 WebSocket 客户端：只支持 CDP 需要的那部分\n * - 握手（HTTP Upgrade + Sec-WebSocket-Key）\n * - 文本帧收发（server→client 不掩码，client→server 必须掩码）\n * - 分片重组、ping→pong\n * 零依赖，Node 18+ 可用。\n */\nimport net from \"node:net\";\nimport crypto from \"node:crypto\";\n\n/** 编码一帧客户端 WebSocket 帧（必须掩码）。导出供单测。 */\nexport function encodeClientFrame(op, payload) {\n  const data = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);\n  const mask = crypto.randomBytes(4);\n  const len = data.length;\n  let head;\n  if (len < 126) head = Buffer.from([0x80 | op, 0x80 | len]);\n  else if (len < 65536) {\n    head = Buffer.alloc(4);\n    head[0] = 0x80 | op;\n    head[1] = 0x80 | 126;\n    head.writeUInt16BE(len, 2);\n  } else {\n    head = Buffer.alloc(10);\n    head[0] = 0x80 | op;\n    head[1] = 0x80 | 127;\n    head.writeBigUInt64BE(BigInt(len), 2);\n  }\n  const body = Buffer.from(data.map((v, i) => v ^ mask[i % 4]));\n  return Buffer.concat([head, mask, body]);\n}\n\n/**\n * 解析服务端→客户端帧流（不掩码为主）。\n * @returns {{ frames: Array<{op:number, fin:boolean, text?:string, payload:Buffer}>, rest: Buffer }}\n */\nexport function decodeServerFrames(buf) {\n  const frames = [];\n  let cur = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);\n  while (cur.length >= 2) {\n    const b0 = cur[0];\n    const b1 = cur[1];\n    const op = b0 & 0x0f;\n    const fin = (b0 & 0x80) !== 0;\n    const masked = (b1 & 0x80) !== 0;\n    let len = b1 & 0x7f;\n    let off = 2;\n    if (len === 126) {\n      if (cur.length < 4) break;\n      len = cur.readUInt16BE(2);\n      off = 4;\n    } else if (len === 127) {\n      if (cur.length < 10) break;\n      len = Number(cur.readBigUInt64BE(2));\n      off = 10;\n    }\n    const maskLen = masked ? 4 : 0;\n    if (cur.length < off + maskLen + len) break;\n    let payload = cur.subarray(off + maskLen, off + maskLen + len);\n    if (masked) {\n      const m = cur.subarray(off, off + 4);\n      payload = Buffer.from(payload.map((v, i) => v ^ m[i % 4]));\n    }\n    cur = cur.subarray(off + maskLen + len);\n    const frame = { op, fin, payload };\n    if (op === 0x1 || op === 0x0) frame.text = payload.toString(\"utf8\");\n    frames.push(frame);\n  }\n  return { frames, rest: cur };\n}\n\nexport class MiniWS {\n  constructor(url) {\n    this.url = url;\n    this.buf = Buffer.alloc(0);\n    this.handlers = [];\n    this.frag = [];\n  }\n  connect() {\n    const u = new URL(this.url);\n    const key = crypto.randomBytes(16).toString(\"base64\");\n    return new Promise((resolve, reject) => {\n      const sock = net.connect(Number(u.port), u.hostname, () => {\n        sock.write(\n          `GET ${u.pathname}${u.search} HTTP/1.1\\r\\n` +\n            `Host: ${u.host}\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\n` +\n            `Sec-WebSocket-Key: ${key}\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n`,\n        );\n      });\n      this.sock = sock;\n      sock.on(\"error\", reject);\n      let upgraded = false;\n      sock.on(\"data\", (chunk) => {\n        if (!upgraded) {\n          this.buf = Buffer.concat([this.buf, chunk]);\n          const i = this.buf.indexOf(\"\\r\\n\\r\\n\");\n          if (i === -1) return;\n          const head = this.buf.subarray(0, i).toString();\n          // Chrome 回的是 \"HTTP/1.1 101 WebSocket Protocol Handshake\"，\n          // 不是教材里的 \"101 Switching Protocols\"。\n          if (!/^HTTP\\/1\\.[01] 101/.test(head)) {\n            return reject(new Error(\"upgrade failed: \" + head.split(\"\\r\\n\")[0]));\n          }\n          upgraded = true;\n          this.buf = this.buf.subarray(i + 4);\n          resolve();\n          if (this.buf.length) this._drain();\n          return;\n        }\n        this.buf = Buffer.concat([this.buf, chunk]);\n        this._drain();\n      });\n    });\n  }\n  _drain() {\n    while (this.buf.length >= 2) {\n      const b0 = this.buf[0];\n      const b1 = this.buf[1];\n      const op = b0 & 0x0f;\n      const fin = (b0 & 0x80) !== 0;\n      const masked = (b1 & 0x80) !== 0;\n      let len = b1 & 0x7f;\n      let off = 2;\n      if (len === 126) {\n        if (this.buf.length < 4) return;\n        len = this.buf.readUInt16BE(2);\n        off = 4;\n      } else if (len === 127) {\n        if (this.buf.length < 10) return;\n        len = Number(this.buf.readBigUInt64BE(2));\n        off = 10;\n      }\n      const maskLen = masked ? 4 : 0;\n      if (this.buf.length < off + maskLen + len) return;\n      let payload = this.buf.subarray(off + maskLen, off + maskLen + len);\n      if (masked) {\n        const m = this.buf.subarray(off, off + 4);\n        payload = Buffer.from(payload.map((v, i) => v ^ m[i % 4]));\n      }\n      this.buf = this.buf.subarray(off + maskLen + len);\n      if (op === 0x1 || op === 0x0) {\n        // 分片消息：首帧 op=0x1，续帧 op=0x0，最后一帧 FIN=1 才拼接并派发。\n        // 不按 FIN 收尾会把一条大消息拆成几条半截 JSON 派发出去。\n        this.frag.push(payload.toString(\"utf8\"));\n        if (!fin) continue;\n        const text = this.frag.join(\"\");\n        this.frag = [];\n        for (const h of this.handlers) h(text);\n      } else if (op === 0x8) {\n        this.close();\n        return;\n      } else if (op === 0x9) {\n        this._frame(0xa, payload);\n      }\n    }\n  }\n  _frame(op, payload) {\n    this.sock.write(encodeClientFrame(op, payload));\n  }\n  send(text) {\n    this._frame(0x1, Buffer.from(text, \"utf8\"));\n  }\n  onMessage(fn) {\n    this.handlers.push(fn);\n  }\n  closed() {\n    return Boolean(this.sock && (this.sock.destroyed || !this.sock.writable));\n  }\n  close() {\n    try {\n      this.sock.destroy();\n    } catch {\n      /* ignore */\n    }\n  }\n}\n";
+const LOGIN_SOURCE = "#!/usr/bin/env node\n/**\n * 力扣登录脚本：起系统 Chrome（独立 profile + CDP），等用户登录后取 cookie。\n * 由插件落盘后经 exec:node 启动；零 npm 依赖（只用 ./mini-ws.mjs）。\n *\n * 用法：\n *   node login.mjs --profile <dir> --status <file> [--port 9411] [--chrome <path>] [--timeout 300000]\n *   node login.mjs --list-browsers                    列出本机检测到的浏览器\n *   node login.mjs --scan-dir <dir> [<dir>...]        在给定目录里找浏览器可执行文件\n *\n * 状态文件 JSON：\n *   { phase: \"starting\"|\"waiting\"|\"done\"|\"error\"|\"cancelled\", ... }\n */\nimport { spawn, execFileSync } from \"node:child_process\";\nimport fs from \"node:fs\";\nimport os from \"node:os\";\nimport path from \"node:path\";\nimport { MiniWS } from \"./mini-ws.mjs\";\n\nfunction parseArgs(argv) {\n  const out = {\n    profile: \"\",\n    status: \"\",\n    port: 9411,\n    chrome: \"\",\n    timeout: 300000,\n    prefer: [],\n    listBrowsers: false,\n    scanDirs: [],\n  };\n  for (let i = 2; i < argv.length; i += 1) {\n    const a = argv[i];\n    const next = argv[i + 1];\n    if (a === \"--profile\" && next) {\n      out.profile = next;\n      i += 1;\n    } else if (a === \"--status\" && next) {\n      out.status = next;\n      i += 1;\n    } else if (a === \"--port\" && next) {\n      out.port = Number(next) || 9411;\n      i += 1;\n    } else if (a === \"--chrome\" && next) {\n      out.chrome = next;\n      i += 1;\n    } else if (a === \"--timeout\" && next) {\n      out.timeout = Number(next) || 300000;\n      i += 1;\n    } else if (a === \"--prefer\" && next) {\n      // 浏览器优先级列表，分号分隔的绝对路径\n      out.prefer = next.split(\";\").map((s) => s.trim()).filter(Boolean);\n      i += 1;\n    } else if (a === \"--list-browsers\") {\n      out.listBrowsers = true;\n    } else if (a === \"--scan-dir\") {\n      // 后面可以跟多个目录，直到下一个 -- 开头为止\n      let j = i + 1;\n      while (j < argv.length && !String(argv[j]).startsWith(\"--\")) {\n        out.scanDirs.push(argv[j]);\n        j += 1;\n      }\n      i = j - 1;\n    }\n  }\n  return out;\n}\n\nfunction writeStatus(file, obj) {\n  if (!file) return;\n  const payload = JSON.stringify({ ...obj, at: new Date().toISOString() });\n  fs.mkdirSync(path.dirname(file), { recursive: true });\n  fs.writeFileSync(file, payload, \"utf8\");\n}\n\nfunction sleep(ms) {\n  return new Promise((r) => setTimeout(r, ms));\n}\n\nfunction exists(p) {\n  try {\n    return Boolean(p) && fs.existsSync(p);\n  } catch {\n    return false;\n  }\n}\n\n/** 列出本机所有可用的 Chromium 系浏览器，按优先级排序（Chrome > Edge > 其他）。 */\nfunction detectBrowsers() {\n  const found = [];\n  const seen = new Set();\n  const add = (name, p) => {\n    if (!p || !exists(p)) return;\n    const key = p.toLowerCase();\n    if (seen.has(key)) return;\n    seen.add(key);\n    found.push({ name, path: p });\n  };\n  const plat = process.platform;\n\n  if (plat === \"win32\") {\n    // 注册表是跨安装位置的权威来源\n    for (const [exe, label] of [\n      [\"chrome.exe\", \"Google Chrome\"],\n      [\"msedge.exe\", \"Microsoft Edge\"],\n      [\"brave.exe\", \"Brave\"],\n      [\"vivaldi.exe\", \"Vivaldi\"],\n    ]) {\n      try {\n        const out = execFileSync(\n          \"reg\",\n          [\"query\", `HKLM\\\\SOFTWARE\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\App Paths\\\\${exe}`, \"/ve\"],\n          // 注册表键不存在时 reg 会往 stderr 写 ERROR 并把退出码设成 1；\n          // 不吞掉 stderr 的话，这个错误会污染 --list-browsers 的 JSON 输出。\n          { encoding: \"utf8\", stdio: [\"ignore\", \"pipe\", \"ignore\"] },\n        );\n        const m = out.match(/REG_SZ\\s+(.+\\.exe)/i);\n        if (m) add(label, m[1].trim());\n      } catch {\n        /* ignore */\n      }\n    }\n    const pf = process.env[\"PROGRAMFILES\"] || \"C:\\\\Program Files\";\n    const pf86 = process.env[\"PROGRAMFILES(X86)\"] || \"C:\\\\Program Files (x86)\";\n    const la = process.env.LOCALAPPDATA || \"\";\n    add(\"Google Chrome\", path.join(pf, \"Google\", \"Chrome\", \"Application\", \"chrome.exe\"));\n    add(\"Google Chrome\", path.join(pf86, \"Google\", \"Chrome\", \"Application\", \"chrome.exe\"));\n    add(\"Google Chrome\", path.join(la, \"Google\", \"Chrome\", \"Application\", \"chrome.exe\"));\n    add(\"Microsoft Edge\", path.join(pf86, \"Microsoft\", \"Edge\", \"Application\", \"msedge.exe\"));\n    add(\"Microsoft Edge\", path.join(pf, \"Microsoft\", \"Edge\", \"Application\", \"msedge.exe\"));\n    add(\"Microsoft Edge\", path.join(la, \"Microsoft\", \"Edge\", \"Application\", \"msedge.exe\"));\n    add(\"Brave\", path.join(pf, \"BraveSoftware\", \"Brave-Browser\", \"Application\", \"brave.exe\"));\n    add(\"Vivaldi\", path.join(la, \"Vivaldi\", \"Application\", \"vivaldi.exe\"));\n  } else if (plat === \"darwin\") {\n    add(\"Google Chrome\", \"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\");\n    add(\"Microsoft Edge\", \"/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge\");\n    add(\"Chromium\", \"/Applications/Chromium.app/Contents/MacOS/Chromium\");\n    add(\"Brave\", \"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser\");\n    add(\"Vivaldi\", \"/Applications/Vivaldi.app/Contents/MacOS/Vivaldi\");\n  } else {\n    for (const [bin, label] of [\n      [\"google-chrome\", \"Google Chrome\"],\n      [\"google-chrome-stable\", \"Google Chrome\"],\n      [\"chromium\", \"Chromium\"],\n      [\"chromium-browser\", \"Chromium\"],\n      [\"microsoft-edge\", \"Microsoft Edge\"],\n      [\"brave-browser\", \"Brave\"],\n      [\"vivaldi-stable\", \"Vivaldi\"],\n    ]) {\n      try {\n        const out = execFileSync(\"which\", [bin], { encoding: \"utf8\", stdio: [\"ignore\", \"pipe\", \"ignore\"] }).trim();\n        add(label, out);\n      } catch {\n        /* ignore */\n      }\n    }\n  }\n  return found;\n}\n\n/** 在各个系统目录里找浏览器可执行文件。返回 [{name, path}]。 */\nconst BROWSER_EXES = (() => {\n  const win = [\n    [\"chrome.exe\", \"Google Chrome\"],\n    [\"msedge.exe\", \"Microsoft Edge\"],\n    [\"brave.exe\", \"Brave\"],\n    [\"vivaldi.exe\", \"Vivaldi\"],\n    [\"chromium.exe\", \"Chromium\"],\n  ];\n  const mac = [\n    [\"Google Chrome\", \"Google Chrome\"],\n    [\"Microsoft Edge\", \"Microsoft Edge\"],\n    [\"Brave Browser\", \"Brave\"],\n    [\"Vivaldi\", \"Vivaldi\"],\n    [\"Chromium\", \"Chromium\"],\n  ];\n  const linux = [\n    [\"google-chrome\", \"Google Chrome\"],\n    [\"google-chrome-stable\", \"Google Chrome\"],\n    [\"chromium\", \"Chromium\"],\n    [\"chromium-browser\", \"Chromium\"],\n    [\"microsoft-edge\", \"Microsoft Edge\"],\n    [\"brave-browser\", \"Brave\"],\n    [\"vivaldi-stable\", \"Vivaldi\"],\n  ];\n  const plat = process.platform;\n  return plat === \"win32\" ? win : plat === \"darwin\" ? mac : linux;\n})();\n\n/**\n * 在用户指定的目录里递归找浏览器可执行文件。\n * 深度上限 4：Chrome 的布局是 App/Application/chrome.exe，\n * 再深就只是在扫无关文件了。\n */\nfunction scanDirForBrowsers(dir, depth = 0, maxDepth = 4, out = []) {\n  if (depth > maxDepth) return out;\n  let entries;\n  try {\n    entries = fs.readdirSync(dir, { withFileTypes: true });\n  } catch {\n    return out;\n  }\n  for (const ent of entries) {\n    const full = path.join(dir, ent.name);\n    if (ent.isDirectory()) {\n      // 跳过体积巨大且绝不会有浏览器的目录，避免扫整块磁盘。\n      if (/^(node_modules|\\.git|Windows|System32|SysWOW64)$/i.test(ent.name)) continue;\n      scanDirForBrowsers(full, depth + 1, maxDepth, out);\n      continue;\n    }\n    const hit = BROWSER_EXES.find(([exe]) => exe.toLowerCase() === ent.name.toLowerCase());\n    if (hit) out.push({ name: hit[1], path: full });\n    // macOS 的浏览器是 .app 包，真正的可执行文件在 Contents/MacOS 下，\n    // 上面递归会自然走进去；这里再补一条直接命中 .app 的情况。\n    if (process.platform === \"darwin\" && ent.name.endsWith(\".app\")) {\n      const label = hit ? hit[1] : ent.name.replace(/\\.app$/, \"\");\n      const exe = path.join(full, \"Contents\", \"MacOS\", label);\n      if (exists(exe)) out.push({ name: label, path: exe });\n    }\n  }\n  return out;\n}\n\nfunction detectChrome(explicit, prefs) {\n  if (explicit && exists(explicit)) return explicit;\n  // 用户排过序的优先级列表优先：挑第一个还存在且是合法浏览器的\n  if (Array.isArray(prefs)) {\n    for (const p of prefs) {\n      if (typeof p === \"string\" && exists(p)) return p;\n    }\n  }\n  const list = detectBrowsers();\n  return list.length ? list[0].path : \"\";\n}\n\nasync function waitCdp(port, ms) {\n  const deadline = Date.now() + ms;\n  while (Date.now() < deadline) {\n    try {\n      const ver = await fetch(`http://127.0.0.1:${port}/json/version`).then((r) => r.json());\n      if (ver && ver.webSocketDebuggerUrl) return ver;\n    } catch {\n      /* retry */\n    }\n    await sleep(400);\n  }\n  return null;\n}\n\nasync function listPages(port) {\n  const list = await fetch(`http://127.0.0.1:${port}/json/list`).then((r) => r.json());\n  return Array.isArray(list) ? list : [];\n}\n\nasync function main() {\n  const args = parseArgs(process.argv);\n\n  // 列出本机可用浏览器（设置页用来展示与排序），不需要 profile/status\n  if (args.listBrowsers) {\n    process.stdout.write(JSON.stringify({ ok: true, browsers: detectBrowsers() }) + \"\\n\");\n    process.exit(0);\n  }\n\n  // 在用户选的目录里找浏览器（对应设置页「选择文件夹」）\n  if (args.scanDirs.length) {\n    const found = [];\n    const seen = new Set();\n    for (const d of args.scanDirs) {\n      for (const b of scanDirForBrowsers(d)) {\n        const key = b.path.toLowerCase();\n        if (seen.has(key)) continue;\n        seen.add(key);\n        found.push(b);\n      }\n    }\n    process.stdout.write(JSON.stringify({ ok: true, browsers: found }) + \"\\n\");\n    process.exit(0);\n  }\n\n  if (!args.profile || !args.status) {\n    writeStatus(args.status || path.join(os.tmpdir(), \"lc-login-status.json\"), {\n      phase: \"error\",\n      ok: false,\n      message: \"缺少 --profile 或 --status\",\n    });\n    process.exit(2);\n  }\n\n  const chrome = detectChrome(args.chrome, args.prefer);\n  if (!chrome) {\n    writeStatus(args.status, {\n      phase: \"error\",\n      ok: false,\n      message: \"未找到 Chrome / Edge。请在设置里填写浏览器路径。\",\n    });\n    process.exit(3);\n  }\n\n  fs.mkdirSync(args.profile, { recursive: true });\n\n  let proc = null;\n  let exitInfo = null;\n\n  const probeExisting = async () => {\n    const ver = await waitCdp(args.port, 1200);\n    if (!ver) return null;\n    const pages = await listPages(args.port).catch(() => []);\n    return pages.find((t) => t.type === \"page\" && t.webSocketDebuggerUrl) || null;\n  };\n\n  // 上次脚本异常退出可能留下一个还开着调试端口的浏览器。它的 profile 会锁住，\n  // 直接起新的会失败，所以先把它关掉。注意：这里关的是「我们自己那个 profile 起的」，\n  // 因为调试端口是我们独占的。\n  const stale = await probeExisting();\n  if (stale) {\n    try {\n      const ws0 = new MiniWS(stale.webSocketDebuggerUrl);\n      await ws0.connect();\n      await new Promise((resolve) => {\n        ws0.send(JSON.stringify({ id: 1, method: \"Browser.close\" }));\n        setTimeout(resolve, 1500);\n      });\n      ws0.close();\n    } catch {\n      /* 关不掉就继续，起新的会自己报冲突 */\n    }\n    await sleep(800);\n  }\n\n  writeStatus(args.status, { phase: \"starting\", message: \"正在启动浏览器…\" });\n  proc = spawn(\n    chrome,\n    [\n      `--remote-debugging-port=${args.port}`,\n      `--user-data-dir=${args.profile}`,\n      \"--no-first-run\",\n      \"--no-default-browser-check\",\n      \"--disable-extensions\",\n      \"--window-size=1100,800\",\n      \"https://leetcode.cn/accounts/login/\",\n    ],\n    { detached: true, stdio: \"ignore\" },\n  );\n  // 浏览器启动即退出（profile 被占用、可执行文件损坏）时，不能干等超时后报\n  // 「登录超时」——用户完全看不出真实原因。留住退出信息供后面判定与报错。\n  proc.on(\"exit\", (code, signal) => {\n    exitInfo = { code, signal };\n  });\n  proc.on(\"error\", (err) => {\n    exitInfo = { code: null, signal: null, message: err && err.message ? err.message : String(err) };\n  });\n  proc.unref();\n\n  const ver = await waitCdp(args.port, 30000);\n  if (!ver) {\n    writeStatus(args.status, {\n      phase: \"error\",\n      ok: false,\n      message: exitInfo\n        ? `浏览器启动失败（退出码 ${exitInfo.code}${exitInfo.message ? \"：\" + exitInfo.message : \"\"}）`\n        : \"浏览器调试端口未就绪\",\n    });\n    process.exit(4);\n  }\n\n  let page = await probeExisting();\n  if (!page) {\n    await sleep(1000);\n    page = await probeExisting();\n  }\n  if (!page) {\n    writeStatus(args.status, { phase: \"error\", ok: false, message: \"找不到浏览器页面目标\" });\n    process.exit(5);\n  }\n\n  const ws = new MiniWS(page.webSocketDebuggerUrl);\n  await ws.connect();\n\n  let id = 0;\n  const pending = new Map();\n  ws.onMessage((t) => {\n    let d;\n    try {\n      d = JSON.parse(t);\n    } catch {\n      return;\n    }\n    if (d && pending.has(d.id)) {\n      pending.get(d.id)(d);\n      pending.delete(d.id);\n    }\n  });\n  const send = (method, params = {}) =>\n    new Promise((resolve, reject) => {\n      const mid = ++id;\n      const timer = setTimeout(() => {\n        pending.delete(mid);\n        reject(new Error(\"CDP timeout: \" + method));\n      }, 15000);\n      pending.set(mid, (d) => {\n        clearTimeout(timer);\n        resolve(d);\n      });\n      ws.send(JSON.stringify({ id: mid, method, params }));\n    });\n\n  await send(\"Network.enable\");\n\n  const readAuth = async () => {\n    const r = await send(\"Network.getCookies\", { urls: [\"https://leetcode.cn\"] });\n    const cookies = (r && r.result && r.result.cookies) || [];\n    const session = cookies.find((c) => c.name === \"LEETCODE_SESSION\");\n    const csrf = cookies.find((c) => c.name === \"csrftoken\");\n    if (!session || !session.value) return null;\n    const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join(\"; \");\n    const gql = await fetch(\"https://leetcode.cn/graphql/\", {\n      method: \"POST\",\n      headers: {\n        \"Content-Type\": \"application/json\",\n        Cookie: cookieHeader,\n        Referer: \"https://leetcode.cn/\",\n        \"User-Agent\":\n          \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\",\n      },\n      body: JSON.stringify({ query: \"query{userStatus{isSignedIn username}}\" }),\n    }).then((res) => res.json());\n    const st = gql && gql.data && gql.data.userStatus;\n    if (st && st.isSignedIn) {\n      return {\n        username: st.username || \"\",\n        session: session.value,\n        csrf: csrf ? csrf.value : \"\",\n        cookieHeader,\n      };\n    }\n    return null;\n  };\n\n  // profile 里已有登录态：直接取 cookie，关掉浏览器。\n  const existing = await readAuth();\n  if (existing) {\n    writeStatus(args.status, { phase: \"done\", ok: true, ...existing });\n    ws.close();\n    if (proc) {\n      try {\n        process.kill(proc.pid);\n      } catch {\n        /* ignore */\n      }\n    }\n    process.stdout.write(JSON.stringify({ ok: true, username: existing.username }) + \"\\n\");\n    process.exit(0);\n  }\n\n  writeStatus(args.status, {\n    phase: \"waiting\",\n    message: \"请在打开的浏览器中完成力扣登录（含滑块）\",\n  });\n\n  const deadline = Date.now() + args.timeout;\n  // 刚启动时 CDP 可能只有 service_worker、或暂时一个 page 都没有；浏览器开窗本身也要时间。\n  // 所以「探测不到 page」必须连续多次才算用户关窗，不能一次就判取消。\n  const MISS_LIMIT = 5;\n  let missStreak = 0;\n  let lastAlive = null;\n  while (Date.now() < deadline) {\n    await sleep(2500);\n    // 先看浏览器进程：真的挂了和用户关窗是两回事，报错必须分开。\n    if (exitInfo && exitInfo.code !== null && exitInfo.code !== 0) {\n      writeStatus(args.status, {\n        phase: \"error\",\n        ok: false,\n        message: `浏览器已退出（退出码 ${exitInfo.code}）`,\n      });\n      ws.close();\n      process.exit(6);\n    }\n    try {\n      const live = await listPages(args.port);\n      if (live.some((t) => t.type === \"page\")) {\n        missStreak = 0;\n        lastAlive = \"page\";\n      } else {\n        missStreak += 1;\n        lastAlive = \"no-page\";\n      }\n    } catch {\n      // 端口连不上：可能是浏览器正在退出，也可能是临时抖动。同样给宽限。\n      missStreak += 1;\n      lastAlive = \"unreachable\";\n    }\n    if (missStreak >= MISS_LIMIT) {\n      if (lastAlive === \"unreachable\" && exitInfo) {\n        writeStatus(args.status, {\n          phase: \"error\",\n          ok: false,\n          message: `浏览器已退出（退出码 ${exitInfo.code}）`,\n        });\n      } else {\n        writeStatus(args.status, { phase: \"cancelled\", ok: false, message: \"登录已取消（浏览器已关闭）\" });\n      }\n      ws.close();\n      process.exit(1);\n    }\n    try {\n      const auth = await readAuth();\n      if (auth) {\n        // 登录成功：cookie 交给插件保存，浏览器立刻关掉。\n        // 留着窗口只会让用户每次都要手动关，没有任何收益。\n        writeStatus(args.status, { phase: \"done\", ok: true, ...auth });\n        ws.close();\n        if (proc) {\n          try {\n            process.kill(proc.pid);\n          } catch {\n            /* ignore */\n          }\n        }\n        process.stdout.write(JSON.stringify({ ok: true, username: auth.username }) + \"\\n\");\n        process.exit(0);\n      }\n    } catch {\n      /* 网络抖动，继续等 */\n    }\n  }\n\n  ws.close();\n  if (proc) {\n    try {\n      process.kill(proc.pid);\n    } catch {\n      /* ignore */\n    }\n  }\n  writeStatus(args.status, { phase: \"error\", ok: false, message: \"登录超时，请重试\" });\n  process.exit(1);\n}\n\nmain().catch((err) => {\n  const msg = err && err.message ? err.message : String(err);\n  try {\n    const args = parseArgs(process.argv);\n    writeStatus(args.status, { phase: \"error\", ok: false, message: msg });\n  } catch {\n    /* ignore */\n  }\n  process.stderr.write(msg + \"\\n\");\n  process.exit(1);\n});\n";
+
+const PLUGIN_ID = "leetcode";
+const GQL_URL = "https://leetcode.cn/graphql/";
+const FEEDBACK_ENDPOINT = "https://ccgui-feedback.2653990378.workers.dev";
+const FEEDBACK_REPO = "renhao-wan/ccgui-plugin-leetcode";
+const REQUEST_TIMEOUT_MS = 20000;
+const FEEDBACK_TIMEOUT_MS = 15000;
+const AGENT_TIMEOUT_MS = 180000;
+const LOGIN_POLL_MS = 1200;
+const DEFAULT_CDP_PORT = 9411;
+
+let appCtx = null;
+let activateSeq = 0;
+let fetchSeq = 0;
+let solveSeq = 0;
+let judgeSeq = 0;
+let loginPollTimer = null;
+let toastTimer = null;
+let feedbackNet = null;
+let activeSolve = null;
+
+const DEFAULT_SETTINGS = {
+  defaultLang: "python3",
+  browserOrder: [],   // 浏览器优先级 + 自定义路径清单（探测不到的那部分）
+  engine: "",
+  model: "",
+  workspacePath: "",  // AI 解题的工作目录；空 = 用插件数据目录
+  solveSessionId: "",
+};
+
+const DEFAULT_AUTH = {
+  session: "",
+  csrf: "",
+  cookieHeader: "",
+  username: "",
+};
+
+const DEFAULT_STATE = {
+  settings: { ...DEFAULT_SETTINGS },
+  auth: { ...DEFAULT_AUTH },
+  authLoaded: false,
+  signedIn: false,
+  username: "",
+  view: "plans", // plans | plan | question
+  tab: "ON_GOING", // ON_GOING | HISTORY
+  ongoing: [],
+  history: [],
+  loading: false,
+  loaded: false,
+  error: "",
+  errorKind: "",
+  loginPhase: "", // "" | starting | waiting | done | error | cancelled
+  loginMessage: "",
+  planSlug: "",
+  planDetail: null,
+  planLoading: false,
+  statusFilter: "ALL",
+  difficultyFilter: "ALL",
+  keyword: "",
+  questionSlug: "",
+  question: null,
+  questionLoading: false,
+  langSlug: "python3",
+  // 判题（运行测试 / 提交）。代码是用户可编辑的，不是只读模板。
+  codeText: "",
+  judgeRunning: false,
+  judgeKind: "",        // "" | test | submit
+  judgePhase: "",       // "" | sending | polling
+  judgeResult: null,    // normalizeJudgeResult 的返回值
+  judgeError: "",
+  solving: false,
+  solveText: "",
+  solveError: "",
+  solveStopped: false,
+  toast: "",
+  toastKind: "",
+  catalog: [],
+  catalogLoaded: false,
+  storagePath: "",
+  browsers: [],       // [{ name, path }]，本机探测到的 Chromium 系浏览器
+  browsersLoaded: false,
+  browserScanning: false,
+};
+
+function createStore(initial) {
+  let snap = { ...initial };
+  const listeners = new Set();
+  return {
+    get snap() {
+      return snap;
+    },
+    set(patch) {
+      snap = { ...snap, ...patch };
+      for (const fn of listeners) fn(snap);
+    },
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+  };
+}
+
+const store = createStore({ ...DEFAULT_STATE });
+function set(patch) {
+  store.set(patch);
+}
+
+function showToast(msg, kind) {
+  set({ toast: String(msg || ""), toastKind: kind || "" });
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => set({ toast: "", toastKind: "" }), 2800);
+}
+
+function withTimeout(promise, ms, label) {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error((label || "op") + " timeout")), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+function joinPath(root, ...parts) {
+  const base = String(root || "").replace(/[\\/]+$/, "");
+  const sep = base.includes("\\") ? "\\" : "/";
+  let out = base;
+  for (const p of parts) {
+    const bit = String(p || "")
+      .replace(/^[/\\]+/, "")
+      .replace(/[/\\]+/g, sep);
+    if (bit) out += sep + bit;
+  }
+  return out;
+}
+
+function hostAppVersion(ctx) {
+  try {
+    return ctx && ctx.host && typeof ctx.host.appVersion === "string" ? ctx.host.appVersion : "";
+  } catch {
+    return "";
+  }
+}
+
+function getFeedbackNet() {
+  if (!feedbackNet) {
+    feedbackNet = createFeedbackNet(appCtx, {
+      endpoint: FEEDBACK_ENDPOINT,
+      pluginId: PLUGIN_ID,
+      timeoutMs: FEEDBACK_TIMEOUT_MS,
+    });
+  }
+  return feedbackNet;
+}
+
+async function sendFeedback(ctx, text) {
+  return getFeedbackNet().send(text);
+}
+async function fetchQuota(ctx) {
+  return getFeedbackNet().quota();
+}
+
+async function pluginDataDir(ctx) {
+  if (store.snap.storagePath) return store.snap.storagePath;
+  const ds = ctx && ctx.documentStorage;
+  if (!ds || typeof ds.getLocation !== "function") return "";
+  try {
+    const loc = await ds.getLocation();
+    const p = String(loc && loc.path ? loc.path : "").replace(/[\\/]+$/, "");
+    if (p) set({ storagePath: p });
+    return p;
+  } catch {
+    return "";
+  }
+}
+
+async function writeDoc(ctx, rel, content) {
+  const ds = ctx.documentStorage;
+  const existing = await ds.readText(rel);
+  if (existing && existing.version) {
+    return ds.writeTextAtomic(rel, content, existing.version);
+  }
+  try {
+    return await ds.writeTextAtomic(rel, content, null);
+  } catch {
+    const again = await ds.readText(rel);
+    return ds.writeTextAtomic(rel, content, again && again.version ? again.version : null);
+  }
+}
+
+async function readDocText(ctx, rel) {
+  try {
+    const r = await ctx.documentStorage.readText(rel);
+    return r && typeof r.content === "string" ? r.content : "";
+  } catch {
+    return "";
+  }
+}
+
+const TRANSIENT_NET =
+  /error sending request|econnreset|econnrefused|connection reset|connection closed|socket hang up|dns|tls|certificate|unexpected eof/i;
+
+function messageOf(error) {
+  const raw = error && error.message ? String(error.message) : String(error || "");
+  if (/network:|no declared network|missing permission|without declaring/i.test(raw)) {
+    return "网络授权未生效，请重新安装插件";
+  }
+  if (/timed?\s*out|timeout/i.test(raw)) return "请求超时，请稍后重试";
+  if (TRANSIENT_NET.test(raw)) return "连不上力扣：检查本机网络或系统代理后重试";
+  return raw || "请求失败";
+}
+
+async function httpRequestOnce(method, url, headers, body) {
+  const res = await withTimeout(
+    appCtx.bridge.invoke("plugin_http_request", {
+      method,
+      url,
+      headers: headers || {},
+      body: body == null ? null : body,
+    }),
+    REQUEST_TIMEOUT_MS,
+    "http",
+  );
+  return { status: Number(res && res.status) || 0, body: res && typeof res.body === "string" ? res.body : "" };
+}
+
+async function httpRequest(method, url, headers, body) {
+  try {
+    return await httpRequestOnce(method, url, headers, body);
+  } catch (error) {
+    const raw = error && error.message ? String(error.message) : String(error || "");
+    if (!TRANSIENT_NET.test(raw) || /timed?\s*out|timeout|permission|network:/i.test(raw)) throw error;
+    await new Promise((r) => setTimeout(r, 400));
+    return httpRequestOnce(method, url, headers, body);
+  }
+}
+
+function authHeaders() {
+  const auth = store.snap.auth;
+  const cookie = buildCookieHeader(auth);
+  const headers = {
+    "Content-Type": "application/json",
+    Accept: "application/json",
+    Referer: "https://leetcode.cn/",
+    "User-Agent":
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+  };
+  if (cookie) headers.Cookie = cookie;
+  if (auth && auth.csrf) headers["x-csrftoken"] = auth.csrf;
+  return headers;
+}
+
+async function gql(body) {
+  const res = await httpRequest("POST", GQL_URL, authHeaders(), JSON.stringify(body));
+  if (res.status < 200 || res.status >= 300) {
+    const hint = (res.body || "").replace(/\s+/g, " ").slice(0, 90);
+    return {
+      ok: false,
+      kind: "http",
+      message: "力扣返回 HTTP " + res.status + (hint ? "：" + hint : "") + "。如长期失败请反馈。",
+    };
+  }
+  return parseGraphqlJson(res.body);
+}
+
+async function ensureScripts(ctx) {
+  await writeDoc(ctx, "scripts/mini-ws.mjs", MINI_WS_SOURCE);
+  await writeDoc(ctx, "scripts/login.mjs", LOGIN_SOURCE);
+}
+
+/* ---------- 判题：运行测试用例 / 提交 ---------- */
+
+function judgeHeaders() {
+  const auth = store.snap.auth;
+  const headers = {
+    "Content-Type": "application/json",
+    Accept: "application/json",
+    Referer: "https://leetcode.cn/",
+    Origin: "https://leetcode.cn",
+    "X-Requested-With": "XMLHttpRequest",
+    "User-Agent":
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+  };
+  const cookie = buildCookieHeader(auth);
+  if (cookie) headers.Cookie = cookie;
+  if (auth && auth.csrf) headers["x-csrftoken"] = auth.csrf;
+  return headers;
+}
+
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** 发一次判题请求，处理「too soon」的线性退避；返回任务 id 列表或 null。 */
+async function sendJudge(kind, slug, body) {
+  const url = judgeUrl(kind, slug);
+  let delay = 1;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const res = await httpRequest("POST", url, judgeHeaders(), JSON.stringify(body));
+    if (res.status === 403 || res.status === 401) {
+      throw new Error("登录已失效，请重新登录");
+    }
+    if (res.status < 200 || res.status >= 300) {
+      const hint = String(res.body || "").replace(/\s+/g, " ").slice(0, 90);
+      throw new Error("力扣返回 HTTP " + res.status + (hint ? "：" + hint : ""));
+    }
+    let payload = null;
+    try {
+      payload = JSON.parse(res.body);
+    } catch {
+      throw new Error("力扣返回了无法解析的判题任务");
+    }
+    if (isTooSoon(payload)) {
+      // 「运行代码太快了」不是失败：等一会儿再发。
+      await sleepMs(delay * 1000);
+      delay += 1;
+      continue;
+    }
+    if (payload && payload.error) throw new Error(String(payload.error));
+    return parseJudgeTask(kind, payload);
+  }
+  throw new Error("力扣提示操作过于频繁，请稍后再试");
+}
+
+/** 轮询一个判题任务直到 SUCCESS 或超时。 */
+async function waitJudge(taskId) {
+  const url = judgeUrl("check", "", taskId);
+  for (let i = 0; i < CHECK_MAX_TRIES; i += 1) {
+    await sleepMs(CHECK_INTERVAL_MS);
+    const res = await httpRequest("GET", url, judgeHeaders(), null);
+    if (res.status === 403 || res.status === 401) throw new Error("登录已失效，请重新登录");
+    if (res.status < 200 || res.status >= 300) continue;
+    let payload = null;
+    try {
+      payload = JSON.parse(res.body);
+    } catch {
+      continue;
+    }
+    const tick = judgeTick(payload);
+    if (tick === "done") return payload;
+    if (tick === "fail") {
+      // 力扣偶尔在还没排上队时给出非预期 state，别立刻失败，给它一次机会。
+      if (i < 3) continue;
+      throw new Error("判题失败：" + String((payload && payload.state) || "未知状态"));
+    }
+  }
+  throw new Error("判题超时，请稍后重试");
+}
+
+/**
+ * 运行测试用例 / 提交。
+ *
+ * 与 vsc-leetcode-cli 一致：先发一次拿到任务 id，再轮询 check 端点。
+ * 运行测试会返回两个 id（你的输出 + 期望输出），两个都要等到才有完整结果。
+ */
+async function runJudge(ctx, kind) {
+  const snap = store.snap;
+  if (snap.judgeRunning) return;
+  const q = snap.question;
+  if (!q) return;
+  const slug = snap.questionSlug;
+  if (!slug) return;
+
+  // questionId 与 questionFrontendId 在绝大多数题上相同，但前端展示用的
+  // questionFrontendId 是字符串、且少数题两者不一致。判题接口要的是前者。
+  const questionId = q.questionId;
+  const lang = JUDGE_LANG_SLUGS[snap.langSlug] || snap.langSlug;
+  const dataInput = kind === "test" ? String(q.sampleTestCase || q.exampleTestcases || "") : undefined;
+
+  let body;
+  try {
+    body = buildJudgeBody(kind, {
+      questionId,
+      lang,
+      code: snap.codeText,
+      dataInput,
+    });
+  } catch (error) {
+    set({ judgeError: messageOf(error), judgeResult: null });
+    return;
+  }
+
+  set({
+    judgeRunning: true,
+    judgeKind: kind,
+    judgePhase: "sending",
+    judgeResult: null,
+    judgeError: "",
+  });
+
+  const mySeq = ++judgeSeq;
+  try {
+    const tasks = await sendJudge(kind, slug, body);
+    if (!tasks || !tasks.length) throw new Error("力扣没有返回判题任务 id");
+    if (mySeq !== judgeSeq) return;
+    set({ judgePhase: "polling" });
+
+    const payloads = await Promise.all(tasks.map((t) => waitJudge(t.id)));
+    if (mySeq !== judgeSeq) return;
+
+    // Actual 那条是主结果；Expected 只用于展示期望输出。
+    const actual = payloads[0];
+    const result = normalizeJudgeResult(actual);
+    const expected = payloads.find((p, i) => tasks[i] && tasks[i].type === "Expected");
+    if (expected && !result.expected) {
+      const e = normalizeJudgeResult(expected);
+      result.expected = e.answer || e.stdout || "";
+    }
+    if (kind === "test" && result.ok) result.state = "通过（测试用例全部正确）";
+
+    set({ judgeRunning: false, judgePhase: "", judgeResult: result });
+    // 提交通过了就顺手刷新计划进度，用户能立刻看到「已做」的变化。
+    if (kind === "submit" && result.ok) void refreshAfterSubmit(ctx);
+  } catch (error) {
+    if (mySeq !== judgeSeq) return;
+    set({ judgeRunning: false, judgePhase: "", judgeError: messageOf(error) });
+  }
+}
+
+function cancelJudge() {
+  judgeSeq += 1;
+  set({ judgeRunning: false, judgePhase: "", judgeKind: "" });
+}
+
+/** 提交通过后刷新当前计划，让题目的「已做」状态与进度条跟上。 */
+async function refreshAfterSubmit(ctx) {
+  const slug = store.snap.planSlug;
+  showToast("已通过，正在刷新进度…", "ok");
+  await loadPlans(ctx);
+  if (slug) await loadPlanDetail(ctx, slug);
+}
+
+function stopLoginPoll() {
+  if (loginPollTimer) {
+    clearInterval(loginPollTimer);
+    loginPollTimer = null;
+  }
+}
+
+async function applyAuth(ctx, auth) {
+  const next = {
+    session: auth.session || "",
+    csrf: auth.csrf || "",
+    cookieHeader: auth.cookieHeader || buildCookieHeader(auth),
+    username: auth.username || "",
+  };
+  set({
+    auth: next,
+    signedIn: Boolean(next.session),
+    username: next.username || "",
+  });
+  try {
+    await ctx.storage.set("auth", next);
+  } catch {
+    /* ignore */
+  }
+}
+
+async function clearAuth(ctx, opts) {
+  const keepData = !(opts && opts.clearData);
+  set({
+    auth: { ...DEFAULT_AUTH },
+    signedIn: false,
+    username: "",
+    loginPhase: "",
+    loginMessage: keepData ? "登录已失效，请重新登录" : "",
+  });
+  try {
+    await ctx.storage.delete("auth");
+  } catch {
+    /* ignore */
+  }
+}
+
+async function checkUserStatus(ctx) {
+  const parsed = await gql(buildUserStatusBody());
+  if (!parsed.ok) return { ok: false, message: parsed.message, kind: parsed.kind };
+  const st = parsed.data && parsed.data.userStatus;
+  if (!st || !st.isSignedIn) {
+    return { ok: true, signedIn: false, username: "" };
+  }
+  return { ok: true, signedIn: true, username: String(st.username || "") };
+}
+
+async function loadPlans(ctx) {
+  const seq = ++fetchSeq;
+  set({ loading: true, error: "", errorKind: "" });
+  try {
+    if (!store.snap.auth.session) {
+      if (seq === fetchSeq) {
+        set({
+          loading: false,
+          loaded: true,
+          ongoing: [],
+          history: [],
+          signedIn: false,
+        });
+      }
+      return;
+    }
+
+    const status = await checkUserStatus(ctx);
+    if (seq !== fetchSeq) return;
+    if (!status.ok) {
+      set({ loading: false, loaded: true, error: status.message, errorKind: status.kind || "http" });
+      return;
+    }
+    if (!status.signedIn) {
+      // cookie 过期：提示重新登录，不清计划缓存以外的本地偏好
+      set({
+        signedIn: false,
+        username: "",
+        loginMessage: "登录已过期，请重新登录",
+        loading: false,
+        loaded: true,
+        ongoing: [],
+        history: [],
+        error: "登录已过期，请到设置页重新登录力扣",
+        errorKind: "auth",
+      });
+      return;
+    }
+    set({ signedIn: true, username: status.username });
+    if (status.username && status.username !== store.snap.auth.username) {
+      await applyAuth(ctx, { ...store.snap.auth, username: status.username });
+    }
+
+    const [ong, his] = await Promise.all([
+      gql(buildMyPlansBody("ON_GOING", 0, 20)),
+      gql(buildMyPlansBody("HISTORY", 0, 20)),
+    ]);
+    if (seq !== fetchSeq) return;
+
+    if (!ong.ok) {
+      set({ loading: false, loaded: true, error: ong.message, errorKind: ong.kind });
+      return;
+    }
+    if (!his.ok) {
+      set({ loading: false, loaded: true, error: his.message, errorKind: his.kind });
+      return;
+    }
+
+    const ongoingPayload = ong.data.studyPlanV2UserProgresses;
+    const historyPayload = his.data.studyPlanV2UserProgresses;
+    if (ongoingPayload == null && historyPayload == null) {
+      set({
+        loading: false,
+        loaded: true,
+        signedIn: false,
+        error: "登录已过期，请重新登录",
+        errorKind: "auth",
+        ongoing: [],
+        history: [],
+      });
+      return;
+    }
+
+    const ongoing = normalisePlanList(ongoingPayload).items;
+    const history = normalisePlanList(historyPayload).items;
+    set({
+      loading: false,
+      loaded: true,
+      ongoing,
+      history,
+      error: "",
+      errorKind: "",
+    });
+  } catch (error) {
+    if (seq !== fetchSeq) return;
+    set({ loading: false, loaded: true, error: messageOf(error), errorKind: "net" });
+  }
+}
+
+async function loadPlanDetail(ctx, planSlug) {
+  const slug = String(planSlug || "").trim();
+  if (!slug) return;
+  set({ planLoading: true, planSlug: slug, planDetail: null, error: "", view: "plan" });
+  try {
+    const parsed = await gql(buildPlanDetailBody(slug));
+    if (!parsed.ok) {
+      set({ planLoading: false, error: parsed.message, errorKind: parsed.kind });
+      return;
+    }
+    const detail = parsed.data && parsed.data.studyPlanV2Detail;
+    if (!detail) {
+      set({ planLoading: false, error: "接口可能已变更：未返回计划详情", errorKind: "schema" });
+      return;
+    }
+    set({ planLoading: false, planDetail: detail });
+  } catch (error) {
+    set({ planLoading: false, error: messageOf(error), errorKind: "net" });
+  }
+}
+
+async function loadQuestion(ctx, titleSlug) {
+  const slug = String(titleSlug || "").trim();
+  if (!slug) return;
+  const lang = store.snap.settings.defaultLang || "python3";
+  set({
+    questionLoading: true,
+    questionSlug: slug,
+    question: null,
+    view: "question",
+    langSlug: lang,
+    solveText: "",
+    solveError: "",
+    solveStopped: false,
+    error: "",
+  });
+  try {
+    const parsed = await gql(buildQuestionBody(slug));
+    if (!parsed.ok) {
+      set({ questionLoading: false, error: parsed.message, errorKind: parsed.kind });
+      return;
+    }
+    const q = parsed.data && parsed.data.question;
+    if (!q) {
+      set({ questionLoading: false, error: "接口可能已变更：未返回题面", errorKind: "schema" });
+      return;
+    }
+    const snippets = Array.isArray(q.codeSnippets) ? q.codeSnippets : [];
+    let langSlug = store.snap.langSlug || lang;
+    if (!snippets.some((s) => s && s.langSlug === langSlug) && snippets[0]) {
+      langSlug = snippets[0].langSlug;
+    }
+    const snip = snippets.find((s) => s && s.langSlug === langSlug) || snippets[0];
+    set({
+      questionLoading: false,
+      question: q,
+      langSlug,
+      // 每次进新题都重置判题态；代码初始值是该语言的模板。
+      codeText: snip && snip.code ? snip.code : "",
+      judgeResult: null,
+      judgeError: "",
+      judgeKind: "",
+      judgePhase: "",
+      judgeRunning: false,
+    });
+  } catch (error) {
+    set({ questionLoading: false, error: messageOf(error), errorKind: "net" });
+  }
+}
+
+/** 切换语言时同步换模板，但只在用户没改过代码（等于旧模板）时才换，免得吃掉手写内容。 */
+function selectLang(snippets, nextLang) {
+  const snap = store.snap;
+  const prev = snippets.find((s) => s && s.langSlug === snap.langSlug) || snippets[0];
+  const next = snippets.find((s) => s && s.langSlug === nextLang) || snippets[0];
+  const prevCode = prev && prev.code ? prev.code : "";
+  const untouched = !snap.codeText || snap.codeText === prevCode;
+  set({ langSlug: nextLang, codeText: untouched && next && next.code ? next.code : snap.codeText });
+}
+
+/**
+ * 激活时用已存的 cookie 快速验证一次登录态，只为把用户名补齐。
+ * **不要在这里清 auth**：清空会让 loadPlans 拿着空 cookie 去拉数据、
+ * 又把「登录已过期」再写一遍，状态互相打架。过期判定统一交给 loadPlans。
+ */
+async function verifySavedAuth(ctx) {
+  if (!store.snap.auth.session) return;
+  const mySeq = activateSeq;
+  try {
+    const status = await checkUserStatus(ctx);
+    if (mySeq !== activateSeq) return;
+    if (!status.ok) return; // 网络问题：不当作登录失效
+    if (status.signedIn && status.username && status.username !== store.snap.username) {
+      set({ username: status.username, auth: { ...store.snap.auth, username: status.username } });
+    }
+  } catch {
+    /* 静默：loadPlans 会给明确错误 */
+  }
+}
+
+/**
+ * 探测本机浏览器列表。设置页要展示「实际装了什么」并允许排序，
+ * 而不是让用户手打一个路径——手打路径没有校验，填错了只能等登录失败才发现。
+ */
+async function loadBrowsers(ctx) {
+  const mySeq = activateSeq;
+  try {
+    await ensureScripts(ctx);
+    const root = await pluginDataDir(ctx);
+    if (!root || mySeq !== activateSeq) return;
+    const loginJs = joinPath(root, "scripts", "login.mjs");
+    const res = await withTimeout(
+      ctx.bridge.invoke("plugin_exec_run", {
+        bin: "node",
+        args: [loginJs, "--list-browsers"],
+        timeoutMs: 15000,
+      }),
+      20000,
+      "browsers",
+    );
+    if (mySeq !== activateSeq) return;
+    const out = String((res && res.stdout) || "").trim();
+    let parsed = null;
+    try {
+      parsed = JSON.parse(out.split("\n").filter(Boolean).pop() || "");
+    } catch {
+      parsed = null;
+    }
+    const list = parsed && Array.isArray(parsed.browsers) ? parsed.browsers : [];
+    set({ browsers: list, browsersLoaded: true });
+  } catch {
+    set({ browsers: [], browsersLoaded: true });
+  }
+}
+
+/**
+ * 合并「探测到的浏览器」和「用户自选的额外路径」，按 browserOrder 排序。
+ * 自选路径也要参与排序，否则用户加进去的那条永远排在最后、优先级改不了。
+ */
+function mergeBrowsers(detected, order) {
+  const list = (Array.isArray(detected) ? detected : []).map((b) => ({
+    name: b.name || "浏览器",
+    path: b.path,
+    custom: false,
+  }));
+  const known = new Set(list.map((b) => b.path.toLowerCase()));
+  for (const p of Array.isArray(order) ? order : []) {
+    if (typeof p !== "string" || !p) continue;
+    if (known.has(p.toLowerCase())) continue;
+    known.add(p.toLowerCase());
+    list.push({ name: "自定义", path: p, custom: true });
+  }
+  return sortBrowsers(list, order);
+}
+
+/** 按用户的排序偏好排好浏览器列表；偏好里没提到的追加在后面。 */
+function sortBrowsers(list, order) {
+  const rank = new Map();
+  (Array.isArray(order) ? order : []).forEach((p, i) => rank.set(String(p).toLowerCase(), i));
+  return list.slice().sort((a, b) => {
+    const ra = rank.has(a.path.toLowerCase()) ? rank.get(a.path.toLowerCase()) : 1e6;
+    const rb = rank.has(b.path.toLowerCase()) ? rank.get(b.path.toLowerCase()) : 1e6;
+    return ra - rb;
+  });
+}
+
+async function startLogin(ctx) {
+  stopLoginPoll();
+  set({
+    loginPhase: "starting",
+    loginMessage: "正在准备登录…",
+    error: "",
+  });
+  try {
+    await ensureScripts(ctx);
+    const root = await pluginDataDir(ctx);
+    if (!root) {
+      set({ loginPhase: "error", loginMessage: "读不到插件数据目录" });
+      return;
+    }
+    await writeDoc(ctx, "login-status.json", JSON.stringify({ phase: "starting", message: "starting" }));
+
+    const loginJs = joinPath(root, "scripts", "login.mjs");
+    const profile = joinPath(root, "browser-profile");
+    const statusFile = joinPath(root, "login-status.json");
+    const args = [
+      loginJs,
+      "--profile",
+      profile,
+      "--status",
+      statusFile,
+      "--port",
+      String(DEFAULT_CDP_PORT),
+      "--timeout",
+      "300000",
+    ];
+    // 用户排好序的浏览器优先级（含自定义路径）；脚本挑第一个存在的。
+    const order = mergeBrowsers(store.snap.browsers, store.snap.settings.browserOrder).map((b) => b.path);
+    if (order.length) {
+      args.push("--prefer", order.join(";"));
+    }
+
+    // 浏览器由脚本自己负责在登录成功/超时后关闭；这里用 plugin 生命周期，
+    // 万一脚本异常退出、浏览器还挂着，宿主会在插件卸载时一并回收。
+    await ctx.bridge.invoke("plugin_exec_spawn", {
+      bin: "node",
+      args,
+      lifecycle: "plugin",
+    });
+
+    set({ loginPhase: "waiting", loginMessage: "请在打开的浏览器中登录力扣" });
+
+    const myActivate = activateSeq;
+    loginPollTimer = setInterval(() => {
+      void (async () => {
+        if (myActivate !== activateSeq) {
+          stopLoginPoll();
+          return;
+        }
+        const raw = await readDocText(ctx, "login-status.json");
+        if (!raw) return;
+        let st;
+        try {
+          st = JSON.parse(raw);
+        } catch {
+          return;
+        }
+        const phase = st && st.phase;
+        if (phase === "waiting" || phase === "starting") {
+          set({
+            loginPhase: phase,
+            loginMessage: st.message || (phase === "waiting" ? "请在浏览器中完成登录" : "正在启动…"),
+          });
+          return;
+        }
+        stopLoginPoll();
+        if (phase === "done" && st.ok) {
+          const auth = authFromStatus(st);
+          if (!auth) {
+            set({ loginPhase: "error", loginMessage: "登录结果缺少 session" });
+            return;
+          }
+          await applyAuth(ctx, auth);
+          set({
+            loginPhase: "done",
+            loginMessage: "已登录：" + (auth.username || ""),
+            signedIn: true,
+            username: auth.username || "",
+            error: "",
+          });
+          showToast("登录成功" + (auth.username ? "：" + auth.username : ""), "ok");
+          void loadPlans(ctx);
+          return;
+        }
+        const msg = (st && st.message) || (phase === "cancelled" ? "登录已取消" : "登录失败");
+        set({ loginPhase: phase || "error", loginMessage: msg });
+        showToast(msg, "err");
+      })();
+    }, LOGIN_POLL_MS);
+  } catch (error) {
+    stopLoginPoll();
+    const msg = messageOf(error);
+    set({ loginPhase: "error", loginMessage: msg });
+    showToast(msg, "err");
+  }
+}
+
+async function logout(ctx) {
+  stopLoginPoll();
+  try {
+    await ctx.bridge.invoke("plugin_exec_kill", {});
+  } catch {
+    /* ignore */
+  }
+  await clearAuth(ctx, { clearData: true });
+  set({ ongoing: [], history: [], planDetail: null, question: null, view: "plans" });
+  showToast("已退出登录", "ok");
+}
+
+async function persistSettings(ctx, patch) {
+  const next = { ...store.snap.settings, ...patch };
+  set({ settings: next });
+  try {
+    await ctx.storage.set("settings", next);
+  } catch {
+    /* ignore */
+  }
+}
+
+async function loadCatalog(ctx) {
+  try {
+    if (!ctx.agent || typeof ctx.agent.catalog !== "function") {
+      set({ catalog: [], catalogLoaded: true });
+      return;
+    }
+    const cat = await ctx.agent.catalog();
+    const engines = Array.isArray(cat && cat.engines) ? cat.engines : Array.isArray(cat) ? cat : [];
+    set({ catalog: engines, catalogLoaded: true });
+  } catch (error) {
+    set({ catalog: [], catalogLoaded: true, solveError: messageOf(error) });
+  }
+}
+
+function pickEntry(catalog, engineId) {
+  const list = Array.isArray(catalog) ? catalog : [];
+  if (engineId) {
+    const hit = list.find((e) => e && e.engine === engineId);
+    if (hit) return hit;
+  }
+  return list.find((e) => e && e.available !== false) || list[0] || null;
+}
+
+/** 可用的排前面，其余按显示名排序；下拉里不会一半禁用项挤在最前。 */
+function sortCatalog(list) {
+  return (Array.isArray(list) ? list.slice() : []).sort((a, b) => {
+    const ai = a && a.available === false ? 1 : 0;
+    const bi = b && b.available === false ? 1 : 0;
+    if (ai !== bi) return ai - bi;
+    return String((a && (a.label || a.engine)) || "").localeCompare(
+      String((b && (b.label || b.engine)) || ""),
+      "en",
+    );
+  });
+}
+
+function cancelSolve(ctx) {
+  const session = activeSolve;
+  activeSolve = null;
+  solveSeq += 1;
+  if (session) {
+    session.cancelled = true;
+    session.settled = true;
+    if (session.timer) clearTimeout(session.timer);
+    if (session.off) {
+      try {
+        session.off();
+      } catch {
+        /* ignore */
+      }
+    }
+    if (session.runId && ctx && ctx.agent && typeof ctx.agent.interrupt === "function") {
+      try {
+        ctx.agent.interrupt(session.runId);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  set({ solving: false, solveStopped: true });
+}
+
+async function startSolve(ctx) {
+  const snap = store.snap;
+  const q = snap.question;
+  if (!q || snap.solving) return;
+
+  const seq = ++solveSeq;
+  set({ solving: true, solveText: "", solveError: "", solveStopped: false });
+
+  const contentHtml = q.translatedContent || q.content || "";
+  const contentMd = htmlToMarkdown(contentHtml);
+  const snippets = Array.isArray(q.codeSnippets) ? q.codeSnippets : [];
+  const snip = snippets.find((s) => s && s.langSlug === snap.langSlug) || snippets[0];
+  const prompt = buildSolvePrompt({
+    title: q.translatedTitle || q.title || snap.questionSlug,
+    titleSlug: snap.questionSlug,
+    difficulty: q.difficulty,
+    contentMd,
+    langSlug: snap.langSlug,
+    template: snip ? snip.code : "",
+    sampleTestCase: q.sampleTestCase || q.exampleTestcases || "",
+  });
+
+  if (!snap.catalogLoaded) await loadCatalog(ctx);
+  if (seq !== solveSeq) return;
+
+  const entry = pickEntry(store.snap.catalog, store.snap.settings.engine);
+  if (!entry) {
+    set({ solving: false, solveError: "没有可用引擎，请先在设置里选择" });
+    return;
+  }
+  if (entry.available === false) {
+    set({ solving: false, solveError: "所选引擎当前不可用" });
+    return;
+  }
+
+  const models = (entry.models || []).filter((m) => m && typeof m.id === "string" && m.id.trim());
+  const model =
+    (store.snap.settings.model && models.some((m) => m.id === store.snap.settings.model)
+      ? store.snap.settings.model
+      : models[0] && models[0].id) || "";
+
+  const workspace = await pluginDataDir(ctx);
+  if (!workspace) {
+    set({ solving: false, solveError: "读不到插件数据目录，无法启动 AI" });
+    return;
+  }
+
+  const session = { seq, runId: "", settled: false, cancelled: false, off: null, timer: null };
+  activeSolve = session;
+  let text = "";
+  let queued = [];
+
+  const finish = (error, finalText) => {
+    if (session.settled) return;
+    session.settled = true;
+    if (session.timer) clearTimeout(session.timer);
+    if (session.off) {
+      try {
+        session.off();
+      } catch {
+        /* ignore */
+      }
+    }
+    if (activeSolve === session) activeSolve = null;
+    if (seq !== solveSeq) return;
+    if (error) {
+      set({
+        solving: false,
+        solveText: finalText != null ? finalText : text,
+        solveError: messageOf(error),
+      });
+    } else {
+      set({
+        solving: false,
+        solveText: (finalText != null ? finalText : text) || store.snap.solveText,
+        solveStopped: false,
+        solveError: "",
+      });
+    }
+  };
+
+  const handleEvent = (event) => {
+    if (session.settled || !event || typeof event !== "object") return;
+    if (event.kind === "delta") {
+      const piece =
+        typeof event.data === "object" && event.data
+          ? event.data.text || event.data.delta || event.data.content || ""
+          : typeof event.data === "string"
+            ? event.data
+            : "";
+      if (!piece) return;
+      text += piece;
+      if (seq === solveSeq) set({ solveText: text });
+      return;
+    }
+    if (event.kind === "done") {
+      const finalText = event.data && typeof event.data.text === "string" ? event.data.text : "";
+      finish(null, (finalText || text).trim());
+      return;
+    }
+    if (event.kind === "error") {
+      const detail = (event.data && (event.data.message || event.data.error)) || "模型返回了错误";
+      finish(new Error(String(detail)));
+    }
+  };
+
+  try {
+    // 订阅必须在 start 之前：宿主可能先推 delta 再 resolve runId。
+    session.off = ctx.events.on("agent://" + PLUGIN_ID, (event) => {
+      if (!event || typeof event !== "object" || session.settled) return;
+      if (!session.runId) {
+        queued.push(event);
+        if (queued.length > 500) queued.shift();
+        return;
+      }
+      if (event.runId && event.runId !== session.runId) return;
+      handleEvent(event);
+    });
+
+    session.timer = setTimeout(() => finish(new Error("AI 解题超时，已停止；可复制已生成内容")), AGENT_TIMEOUT_MS);
+
+    const resumeId = store.snap.settings.solveSessionId || "";
+    const once = (sessionId) =>
+      ctx.agent.start({
+        sessionId: sessionId || undefined,
+        engine: entry.engine,
+        model,
+        workspacePath: workspace,
+        prompt,
+      });
+
+    let started;
+    try {
+      started = resumeId ? await once(resumeId) : await once("");
+    } catch {
+      if (resumeId) {
+        await persistSettings(ctx, { solveSessionId: "" });
+        started = await once("");
+      } else {
+        throw new Error("启动 AI 失败");
+      }
+    }
+
+    if (seq !== solveSeq || session.cancelled) {
+      cancelSolve(ctx);
+      return;
+    }
+    session.runId = started && started.runId ? started.runId : "";
+    if (started && started.sessionId) {
+      await persistSettings(ctx, { solveSessionId: started.sessionId });
+    }
+    const buffered = queued;
+    queued = [];
+    for (const event of buffered) {
+      if (session.runId && event.runId && event.runId !== session.runId) continue;
+      handleEvent(event);
+    }
+  } catch (error) {
+    finish(error);
+  }
+}
+
+async function saveSolutionFile(ctx) {
+  const snap = store.snap;
+  const code = extractFirstCodeBlock(snap.solveText) || snap.solveText || "";
+  if (!code.trim()) {
+    showToast("没有可保存的内容", "err");
+    return;
+  }
+  const name = solutionFileName(snap.questionSlug, snap.langSlug);
+  const rel = "solutions/" + name;
+  try {
+    await writeDoc(ctx, rel, code);
+    showToast("已写入 " + rel, "ok");
+  } catch (error) {
+    showToast(messageOf(error), "err");
+  }
+}
+
+async function copyText(text) {
+  const t = String(text || "");
+  if (!t) {
+    showToast("没有可复制的内容", "err");
+    return;
+  }
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(t);
+      showToast("已复制", "ok");
+      return;
+    }
+  } catch {
+    /* fallthrough */
+  }
+  showToast("复制失败：宿主未提供剪贴板", "err");
+}
+
+/* ---------------- UI helpers ---------------- */
+
+function useStore() {
+  const R = appCtx.react;
+  // useSyncExternalStore：每次渲染都读最新 snap，避免子视图刚挂载时
+  // 错过「请求已返回」的那次 set（冒烟里 gql 是同步 mock，特别容易踩）。
+  if (typeof R.useSyncExternalStore === "function") {
+    return R.useSyncExternalStore(
+      (onStoreChange) => store.subscribe(onStoreChange),
+      () => store.snap,
+    );
+  }
+  const state = R.useState(store.snap);
+  const snap = state[0];
+  const setSnap = state[1];
+  R.useEffect(() => store.subscribe((s) => setSnap(s)), []);
+  return snap;
+}
+
+/**
+ * 自绘下拉。实现在共用包 `ccgui-plugin-shared/dropdown`，构建期内联到本文件。
+ *
+ * 原来这里有一份 129 行的本地实现，和 trending / worklog 各写一遍已经漂开：
+ * 焦点项用 `is-focus`、选中项用 `is-active`（共用库是 `is-active` + `aria-selected`），
+ * 箭头是文本 "▾" 而不是 CSS 边框，且漏了 value / label / check / empty 四条 CSS。
+ */
+const Dropdown = createDropdown(() => appCtx.react, { prefix: "lc" });
+
+// 宿主在设置侧栏会把图标渲染两次，其中一个靠宿主塞进来的 className 里的
+// `md:hidden` 隐藏。所以 className 必须原样透传，且**不能写内联 display**——
+// 内联样式会压过 md:hidden，结果就是设置页出现两个图标。
+function Icon(props) {
+  const h = appCtx.react.createElement;
+  const size = (props && props.size) || 18;
+  const attrs = {
+    width: size,
+    height: size,
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 2,
+    strokeLinecap: "round",
+    strokeLinejoin: "round",
+    "aria-hidden": true,
+  };
+  if (props && props.className) attrs.className = props.className;
+  if (props && props.style) attrs.style = props.style;
+  return h(
+    "svg",
+    attrs,
+    h("polyline", { points: "16 18 22 12 16 6" }),
+    h("polyline", { points: "8 6 2 12 8 18" }),
+  );
+}
+
+function ProgressBar(props) {
+  const h = appCtx.react.createElement;
+  const pct = Math.max(0, Math.min(100, Number(props.percent) || 0));
+  return h(
+    "div",
+    { className: "lc-bar", role: "progressbar", "aria-valuenow": pct },
+    h("div", { className: "lc-bar-fill", style: { width: pct + "%" } }),
+  );
+}
+
+function ToastHost() {
+  const h = appCtx.react.createElement;
+  const snap = useStore();
+  if (!snap.toast) return null;
+  return h(
+    "div",
+    { className: "lc-toast" },
+    h(
+      "div",
+      {
+        className:
+          "lc-toast-line" +
+          (snap.toastKind === "ok" ? " lc-toast-ok" : "") +
+          (snap.toastKind === "err" ? " lc-toast-err" : ""),
+      },
+      snap.toast,
+    ),
+  );
+}
+
+function PlanCard(props) {
+  const h = appCtx.react.createElement;
+  const item = props.item;
+  const pct = progressPercent(item.finishedQuestionNum, item.questionNum);
+  return h(
+    "button",
+    {
+      type: "button",
+      className: "lc-card",
+      onClick: () => props.onOpen(item.slug),
+    },
+    h("div", { className: "lc-card-title" }, item.name),
+    h(
+      "div",
+      { className: "lc-card-meta" },
+      progressLabel(item.finishedQuestionNum, item.questionNum) + " · " + pct + "%",
+    ),
+    h(ProgressBar, { percent: pct }),
+    item.nextQuestion
+      ? h(
+          "div",
+          { className: "lc-card-next" },
+          "下一题：",
+          item.nextQuestion.questionFrontendId ? item.nextQuestion.questionFrontendId + ". " : "",
+          item.nextQuestion.title,
+        )
+      : h("div", { className: "lc-card-next muted" }, "暂无下一题"),
+  );
+}
+
+function LoginGate(props) {
+  const h = appCtx.react.createElement;
+  const snap = useStore();
+  return h(
+    "div",
+    { className: "lc-gate" },
+    h("h2", { className: "lc-h2" }, "登录力扣账号"),
+    h(
+      "p",
+      { className: "lc-muted" },
+      "会打开系统 Chrome / Edge 完成登录（滑块可用），插件只读取 cookie，不会保存密码。",
+    ),
+    snap.loginPhase === "waiting" || snap.loginPhase === "starting"
+      ? h("p", { className: "lc-note" }, snap.loginMessage || "登录进行中…")
+      : null,
+    snap.loginPhase === "error" || snap.loginPhase === "cancelled"
+      ? h("p", { className: "lc-error" }, snap.loginMessage)
+      : null,
+    h(
+      "div",
+      { className: "lc-row" },
+      h(
+        "button",
+        {
+          type: "button",
+          className: "lc-btn lc-btn-primary",
+          disabled: snap.loginPhase === "waiting" || snap.loginPhase === "starting",
+          onClick: () => props.onLogin(),
+        },
+        snap.loginPhase === "waiting" || snap.loginPhase === "starting" ? "登录中…" : "登录力扣",
+      ),
+      h(
+        "button",
+        {
+          type: "button",
+          className: "lc-btn",
+          onClick: () => appCtx.ui.openSettings(),
+        },
+        "打开设置",
+      ),
+    ),
+  );
+}
+
+function PlansView() {
+  const R = appCtx.react;
+  const h = R.createElement;
+  const snap = useStore();
+  const ctx = appCtx;
+
+  R.useEffect(() => {
+    if (!snap.authLoaded) return;
+    if (!snap.loaded && !snap.loading) void loadPlans(ctx);
+  }, [snap.authLoaded]);
+
+  if (!snap.authLoaded) {
+    return h("div", { className: "lc-page" }, h("p", { className: "lc-muted" }, "加载中…"));
+  }
+
+  if (!snap.signedIn && !snap.auth.session) {
+    return h(
+      "div",
+      { className: "lc-page" },
+      h(LoginGate, { onLogin: () => startLogin(ctx) }),
+      h(ToastHost),
+    );
+  }
+
+  const list = snap.tab === "HISTORY" ? snap.history : snap.ongoing;
+
+  return h(
+    "div",
+    { className: "lc-page" },
+    h(
+      "div",
+      { className: "lc-toolbar" },
+      h("div", { className: "lc-title" }, "我的学习计划"),
+      h(
+        "div",
+        { className: "lc-toolbar-right" },
+        snap.username
+          ? h("span", { className: "lc-user" }, snap.username)
+          : h("span", { className: "lc-user muted" }, "未确认登录态"),
+        h(
+          "button",
+          {
+            type: "button",
+            className: "lc-btn",
+            disabled: snap.loading,
+            onClick: () => void loadPlans(ctx),
+          },
+          snap.loading ? "刷新中…" : "刷新",
+        ),
+      ),
+    ),
+    snap.error ? h("div", { className: "lc-error-banner" }, snap.error) : null,
+    h(
+      "div",
+      { className: "lc-seg" },
+      h(
+        "button",
+        {
+          type: "button",
+          className: "lc-seg-item" + (snap.tab === "ON_GOING" ? " is-active" : ""),
+          onClick: () => set({ tab: "ON_GOING" }),
+        },
+        "进行中（" + snap.ongoing.length + "）",
+      ),
+      h(
+        "button",
+        {
+          type: "button",
+          className: "lc-seg-item" + (snap.tab === "HISTORY" ? " is-active" : ""),
+          onClick: () => set({ tab: "HISTORY" }),
+        },
+        "历史（" + snap.history.length + "）",
+      ),
+    ),
+    snap.loading && !snap.loaded
+      ? h("p", { className: "lc-muted" }, "正在拉取计划…")
+      : list.length === 0
+        ? h(
+            "p",
+            { className: "lc-muted" },
+            snap.tab === "HISTORY" ? "暂无历史计划" : "暂无进行中的计划。可在力扣网站加入学习计划后刷新。",
+          )
+        : h(
+            "div",
+            { className: "lc-grid" },
+            list.map((item) =>
+              h(PlanCard, {
+                key: item.id || item.slug,
+                item,
+                onOpen: (slug) => void loadPlanDetail(ctx, slug),
+              }),
+            ),
+          ),
+    h(ToastHost),
+  );
+}
+
+function PlanDetailView() {
+  const R = appCtx.react;
+  const h = R.createElement;
+  const snap = useStore();
+  const ctx = appCtx;
+  const detail = snap.planDetail;
+
+  if (snap.planLoading) {
+    return h("div", { className: "lc-page" }, h("p", { className: "lc-muted" }, "加载计划详情…"));
+  }
+  if (!detail) {
+    return h(
+      "div",
+      { className: "lc-page" },
+      h("button", { type: "button", className: "lc-link", onClick: () => set({ view: "plans" }) }, "← 返回计划列表"),
+      snap.error ? h("div", { className: "lc-error-banner" }, snap.error) : h("p", { className: "lc-muted" }, "无详情"),
+    );
+  }
+
+  const allQs = flattenPlanQuestions(detail);
+  const counts = countByStatus(allQs);
+  const filtered = filterQuestions(allQs, {
+    keyword: snap.keyword,
+    status: snap.statusFilter,
+    difficulty: snap.difficultyFilter,
+  });
+
+  const groups = detail.planSubGroups || [];
+
+  return h(
+    "div",
+    { className: "lc-page" },
+    h(
+      "div",
+      { className: "lc-toolbar" },
+      h(
+        "button",
+        { type: "button", className: "lc-link", onClick: () => set({ view: "plans", planDetail: null }) },
+        "← 我的计划",
+      ),
+      h("div", { className: "lc-title" }, detail.name || detail.slug),
+    ),
+    h(
+      "div",
+      { className: "lc-filters" },
+      h("input", {
+        className: "lc-input",
+        placeholder: "搜索题号 / 标题",
+        value: snap.keyword,
+        onChange: (ev) => set({ keyword: ev.target.value }),
+      }),
+      h(Dropdown, {
+        items: [
+          { value: "ALL", label: "全部状态" },
+          { value: "TO_DO", label: "未做（" + counts.TO_DO + "）" },
+          { value: "PAST_SOLVED", label: "已做过（" + counts.PAST_SOLVED + "）" },
+        ],
+        value: snap.statusFilter,
+        onChange: (v) => set({ statusFilter: v }),
+      }),
+      h(Dropdown, {
+        items: [
+          { value: "ALL", label: "全部难度" },
+          { value: "EASY", label: "简单" },
+          { value: "MEDIUM", label: "中等" },
+          { value: "HARD", label: "困难" },
+        ],
+        value: snap.difficultyFilter,
+        onChange: (v) => set({ difficultyFilter: v }),
+      }),
+    ),
+    h("p", { className: "lc-muted" }, "共 " + allQs.length + " 题，当前显示 " + filtered.length + " 题"),
+    groups.map((g) => {
+      const qs = filterQuestions(g.questions || [], {
+        keyword: snap.keyword,
+        status: snap.statusFilter,
+        difficulty: snap.difficultyFilter,
+      });
+      if (!qs.length) return null;
+      return h(
+        "section",
+        { key: g.slug || g.name, className: "lc-group" },
+        h("h3", { className: "lc-h3" }, (g.name || g.slug) + "（" + qs.length + "）"),
+        h(
+          "div",
+          { className: "lc-qlist" },
+          qs.map((q) =>
+            h(
+              "button",
+              {
+                type: "button",
+                key: q.titleSlug,
+                className: "lc-qrow",
+                onClick: () => void loadQuestion(ctx, q.titleSlug),
+              },
+              h(
+                "span",
+                {
+                  className:
+                    "lc-badge " +
+                    (q.status === "PAST_SOLVED" ? "lc-badge-done" : "lc-badge-todo"),
+                },
+                q.status === "PAST_SOLVED" ? "已做" : "未做",
+              ),
+              h(
+                "span",
+                {
+                  className:
+                    "lc-diff lc-diff-" + String(q.difficulty || "").toLowerCase(),
+                },
+                q.difficulty === "EASY" ? "简" : q.difficulty === "HARD" ? "难" : "中",
+              ),
+              h(
+                "span",
+                { className: "lc-qtitle" },
+                (q.questionFrontendId ? q.questionFrontendId + ". " : "") +
+                  (q.translatedTitle || q.title || q.titleSlug),
+              ),
+            ),
+          ),
+        ),
+      );
+    }),
+    h(ToastHost),
+  );
+}
+
+function QuestionView() {
+  const R = appCtx.react;
+  const h = R.createElement;
+  const snap = useStore();
+  const ctx = appCtx;
+  const q = snap.question;
+
+  if (snap.questionLoading) {
+    return h("div", { className: "lc-page" }, h("p", { className: "lc-muted" }, "加载题面…"));
+  }
+  if (!q) {
+    return h(
+      "div",
+      { className: "lc-page" },
+      h(
+        "button",
+        {
+          type: "button",
+          className: "lc-link",
+          onClick: () => set({ view: snap.planSlug ? "plan" : "plans" }),
+        },
+        "← 返回",
+      ),
+      snap.error ? h("div", { className: "lc-error-banner" }, snap.error) : null,
+    );
+  }
+
+  const snippets = Array.isArray(q.codeSnippets) ? q.codeSnippets : [];
+  const snip = snippets.find((s) => s && s.langSlug === snap.langSlug) || snippets[0];
+  const contentMd = htmlToMarkdown(q.translatedContent || q.content || "");
+  const langItems = snippets.map((s) => ({
+    value: s.langSlug,
+    label: s.lang || langLabel(s.langSlug),
+  }));
+  const editable = q.enableRunCode !== false;
+  const signedIn = Boolean(snap.signedIn || snap.auth.session);
+  const canJudge = signedIn && editable && Boolean(snap.codeText && snap.codeText.trim()) && !snap.judgeRunning;
+  const r = snap.judgeResult;
+
+  return h(
+    "div",
+    { className: "lc-page" },
+    h(
+      "div",
+      { className: "lc-toolbar" },
+      h(
+        "button",
+        {
+          type: "button",
+          className: "lc-link",
+          onClick: () =>
+            set({
+              view: snap.planDetail ? "plan" : "plans",
+              question: null,
+              solveText: "",
+              solveError: "",
+            }),
+        },
+        "← 返回",
+      ),
+      h(
+        "div",
+        { className: "lc-title" },
+        (q.translatedTitle || q.title || snap.questionSlug) +
+          (q.difficulty ? " · " + q.difficulty : ""),
+      ),
+    ),
+    h("div", { className: "lc-md" }, renderMarkdown(h, contentMd, { prefix: "lc" })),
+    h(
+      "div",
+      { className: "lc-section" },
+      h(
+        "div",
+        { className: "lc-section-head" },
+        h("h3", { className: "lc-h3" }, "代码"),
+        langItems.length
+          ? h(Dropdown, {
+              items: langItems,
+              value: snap.langSlug,
+              onChange: (v) => selectLang(snippets, v),
+            })
+          : null,
+      ),
+      h("textarea", {
+        className: "lc-code-editor",
+        value: snap.codeText,
+        spellCheck: false,
+        rows: 14,
+        placeholder: "在这里写代码，或先点「恢复模板」",
+        "aria-label": "代码编辑器",
+        onChange: (ev) => set({ codeText: ev.target.value }),
+      }),
+      h(
+        "div",
+        { className: "lc-row" },
+        h(
+          "button",
+          {
+            type: "button",
+            className: "lc-btn",
+            onClick: () => set({ codeText: snip && snip.code ? snip.code : "" }),
+          },
+          "恢复模板",
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            className: "lc-btn",
+            onClick: () => void copyText(snap.codeText),
+          },
+          "复制代码",
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            className: "lc-btn lc-btn-primary",
+            disabled: !canJudge,
+            title: !signedIn ? "先登录力扣" : editable ? "" : "这道题不支持在线运行",
+            onClick: () => void runJudge(ctx, "test"),
+          },
+          snap.judgeRunning && snap.judgeKind === "test"
+            ? snap.judgePhase === "polling"
+              ? "判题中…"
+              : "提交中…"
+            : "运行测试用例",
+        ),
+        h(
+          "button",
+          {
+            type: "button",
+            className: "lc-btn",
+            disabled: !canJudge,
+            title: !signedIn ? "先登录力扣" : editable ? "" : "这道题不支持在线提交",
+            onClick: () => void runJudge(ctx, "submit"),
+          },
+          snap.judgeRunning && snap.judgeKind === "submit"
+            ? snap.judgePhase === "polling"
+              ? "判题中…"
+              : "提交中…"
+            : "提交",
+        ),
+        snap.judgeRunning
+          ? h(
+              "button",
+              { type: "button", className: "lc-btn", onClick: () => cancelJudge() },
+              "取消",
+            )
+          : null,
+      ),
+      snap.judgeError ? h("div", { className: "lc-error-banner" }, snap.judgeError) : null,
+      r ? judgeResultPanel(h, r) : null,
+    ),
+    snap.solveError ? h("div", { className: "lc-error-banner" }, snap.solveError) : null,
+    h(
+      "div",
+      { className: "lc-section" },
+      h(
+        "div",
+        { className: "lc-row" },
+        h(
+          "button",
+          {
+            type: "button",
+            className: "lc-btn",
+            disabled: snap.solving,
+            onClick: () => void startSolve(ctx),
+          },
+          snap.solving ? "AI 解题中…" : "让 AI 解这道题",
+        ),
+        snap.solving
+          ? h(
+              "button",
+              { type: "button", className: "lc-btn", onClick: () => cancelSolve(ctx) },
+              "停止",
+            )
+          : null,
+      ),
+    ),
+    snap.solveText || snap.solving
+      ? h(
+          "div",
+          { className: "lc-section" },
+          h("h3", { className: "lc-h3" }, snap.solveStopped ? "AI 题解（已停止）" : "AI 题解"),
+          h("div", { className: "lc-md" }, renderMarkdown(h, snap.solveText || "…", { prefix: "lc" })),
+          h(
+            "div",
+            { className: "lc-row" },
+            h(
+              "button",
+              {
+                type: "button",
+                className: "lc-btn",
+                onClick: () => void copyText(extractFirstCodeBlock(snap.solveText) || snap.solveText),
+              },
+              "复制代码",
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                className: "lc-btn",
+                onClick: () => void saveSolutionFile(ctx),
+              },
+              "写入插件目录",
+            ),
+          ),
+        )
+      : null,
+    h(ToastHost),
+  );
+}
+
+/** 判题结果面板：状态行 + 通过数 + 运行/内存 + 出错时的对比与 stdout。 */
+function judgeResultPanel(h, r) {
+  const pct = (v) => (v == null ? "" : "，超过 " + v.toFixed(1) + "% 的提交");
+  const rows = [];
+
+  rows.push(
+    h(
+      "div",
+      { className: "lc-judge-head" },
+      h(
+        "span",
+        { className: "lc-judge-state " + (r.ok ? "is-ok" : "is-bad") },
+        r.state || (r.ok ? "通过" : "未通过"),
+      ),
+      r.total > 0
+        ? h("span", { className: "lc-judge-count" }, r.passed + " / " + r.total + " 个用例通过")
+        : null,
+    ),
+  );
+
+  if (r.ok && (r.runtime || r.memory)) {
+    rows.push(
+      h(
+        "p",
+        { className: "lc-judge-meta" },
+        [r.runtime ? "运行 " + r.runtime + pct(r.runtimePercentile) : "", r.memory ? "内存 " + r.memory + pct(r.memoryPercentile) : ""]
+          .filter(Boolean)
+          .join(" · "),
+      ),
+    );
+  }
+
+  if (r.compileError) {
+    rows.push(h("h4", { className: "lc-judge-sub" }, "编译错误"));
+    rows.push(h("pre", { className: "lc-code" }, r.compileError));
+  }
+
+  if (!r.ok && r.testcase) {
+    rows.push(h("h4", { className: "lc-judge-sub" }, "出错的用例"));
+    rows.push(h("pre", { className: "lc-code" }, r.testcase));
+  }
+  if (!r.ok && r.answer) {
+    rows.push(h("h4", { className: "lc-judge-sub" }, "你的输出"));
+    rows.push(h("pre", { className: "lc-code" }, r.answer));
+  }
+  if (!r.ok && r.expected) {
+    rows.push(h("h4", { className: "lc-judge-sub" }, "期望输出"));
+    rows.push(h("pre", { className: "lc-code" }, r.expected));
+  }
+  if (r.stdout) {
+    rows.push(h("h4", { className: "lc-judge-sub" }, "标准输出"));
+    rows.push(h("pre", { className: "lc-code" }, r.stdout));
+  }
+
+  return h("div", { className: "lc-judge" }, rows);
+}
+
+function MainTab() {
+  const h = appCtx.react.createElement;
+  const snap = useStore();
+  if (snap.view === "question") return h(QuestionView);
+  if (snap.view === "plan") return h(PlanDetailView);
+  return h(PlansView);
+}
+
+function FeedbackSection() {
+  const R = appCtx.react;
+  const h = R.createElement;
+  const ctx = appCtx;
+  const form = useFeedbackForm(R, {
+    repo: FEEDBACK_REPO,
+    pluginName: "力扣学习计划",
+    pluginVersion: ctx.version,
+    hostVersion: hostAppVersion(ctx),
+    send: (text) => sendFeedback(ctx, text),
+    quota: () => fetchQuota(ctx),
+  });
+  return form.render(h, {
+    prefix: "lc",
+    // bare：外层由 settingSection 统一套卡片。用 section 会再套一层，
+    // 变成「卡片里还有一张卡片」，和别的设置节明显不一致。
+    variant: "bare",
+    rows: 4,
+    classes: {
+      input: "",          // 用 lc-feedback-text 自带的样式，不要再叠 lc-textarea
+      primaryBtn: "",
+      secondaryBtn: "",
+      hint: "lc-field-hint",
+      note: "lc-field-hint",
+      linkBtn: "",
+      muted: "",
+    },
+  });
+}
+
+/** 设置区的一个字段：标签 + 控件 + 说明，纵向排；与其余插件的左标签右面板一致。 */
+function settingField(h, label, control, hint) {
+  return h(
+    "div",
+    { className: "lc-field" },
+    h("label", { className: "lc-field-label" }, label),
+    control,
+    hint ? h("p", { className: "lc-field-hint" }, hint) : null,
+  );
+}
+
+/** 设置区的一节：左边写「这一节是干什么的」，右边放控件卡片。 */
+function settingSection(h, title, desc, children) {
+  return h(
+    "section",
+    { className: "lc-set-section" },
+    h(
+      "div",
+      { className: "lc-set-label" },
+      h("h2", null, title),
+      desc ? h("p", null, desc) : null,
+    ),
+    h("div", { className: "lc-set-panel" }, children),
+  );
+}
+
+function SettingsSection() {
+  const R = appCtx.react;
+  const h = R.createElement;
+  const snap = useStore();
+  const ctx = appCtx;
+
+  R.useEffect(() => {
+    if (!snap.catalogLoaded) void loadCatalog(ctx);
+    if (!snap.browsersLoaded) void loadBrowsers(ctx);
+  }, []);
+
+  // 与其他插件一致：第一项是「自动」，不可用引擎保留但禁用。
+  const engineItems = [{ value: "", label: "自动（第一个可用引擎）" }];
+  for (const e of sortCatalog(snap.catalog)) {
+    engineItems.push({
+      value: e.engine,
+      label: (e.label || e.engine) + (e.available === false ? "（不可用）" : ""),
+      disabled: e.available === false,
+    });
+  }
+  if (!snap.catalogLoaded) {
+    engineItems.push({ value: "", label: "读取引擎目录中…", disabled: true });
+  }
+  const entry = pickEntry(snap.catalog, snap.settings.engine);
+  const modelItems = [{ value: "", label: "自动（该引擎的第一个模型）" }];
+  for (const m of (entry && entry.models) || []) {
+    if (m && m.id) modelItems.push({ value: m.id, label: m.label || m.id });
+  }
+
+  const langItems = [
+    { value: "python3", label: "Python3" },
+    { value: "java", label: "Java" },
+    { value: "cpp", label: "C++" },
+    { value: "javascript", label: "JavaScript" },
+    { value: "typescript", label: "TypeScript" },
+    { value: "golang", label: "Go" },
+    { value: "rust", label: "Rust" },
+    { value: "csharp", label: "C#" },
+  ];
+
+  const signedIn = Boolean(snap.signedIn || snap.auth.session);
+  const loginBusy = snap.loginPhase === "waiting" || snap.loginPhase === "starting";
+  const browsers = mergeBrowsers(snap.browsers, snap.settings.browserOrder);
+
+  /** 打开系统文件夹选择器选 AI 工作区；路径只能来自选择器（手打没有 grant）。 */
+  async function chooseWorkspace() {
+    if (!ctx.assets || typeof ctx.assets.grantDirectory !== "function") {
+      showToast("当前宿主不支持目录选择", "err");
+      return;
+    }
+    try {
+      const grant = await ctx.assets.grantDirectory();
+      const picked = grant && grant.path ? String(grant.path) : "";
+      if (!picked) return;
+      void persistSettings(ctx, { workspacePath: picked });
+    } catch {
+      /* 用户取消选择：静默 */
+    }
+  }
+
+  // 没设工作区时显示插件数据目录的真实路径——只写「默认」等于没说实际 cwd。
+  const ownDataDir = snap.storagePath || "";
+  const workspaceShown = snap.settings.workspacePath || ownDataDir;
+  const workspaceControl = h(
+    "div",
+    { className: "lc-path" },
+    h(
+      "span",
+      {
+        className: "lc-path-value" + (snap.settings.workspacePath ? "" : " is-default"),
+        title: snap.settings.workspacePath
+          ? workspaceShown
+          : ownDataDir
+            ? "默认值，即插件数据目录：" + ownDataDir
+            : "正在读取插件数据目录…",
+      },
+      workspaceShown || "插件数据目录（正在读取…）",
+    ),
+    h(
+      "button",
+      {
+        type: "button",
+        className: "lc-btn lc-path-pick",
+        onClick: () => void chooseWorkspace(),
+      },
+      "选择…",
+    ),
+    snap.settings.workspacePath
+      ? h(
+          "button",
+          {
+            type: "button",
+            className: "lc-btn lc-path-pick",
+            title: "改回插件数据目录",
+            onClick: () => void persistSettings(ctx, { workspacePath: "" }),
+          },
+          "用默认",
+        )
+      : null,
+  );
+
+  /** 上移/下移一个浏览器，写回 browserOrder。 */
+  const moveBrowser = (index, step) => {
+    const list = browsers.map((b) => b.path);
+    const to = index + step;
+    if (to < 0 || to >= list.length) return;
+    const next = list.slice();
+    next[index] = list[to];
+    next[to] = list[index];
+    void persistSettings(ctx, { browserOrder: next });
+  };
+
+  /* ---- 浏览器：探测到的列表（可排序）+ 用户自选的额外路径 ---- */
+
+  /**
+   * 选一个目录，在里面找浏览器可执行文件。
+   *
+   * 为什么是选目录而不是选文件：宿主 SDK 只保证提供 `assets.grantDirectory`，
+   * 没有 `grantFile`。之前写的 `grantFile` 判断恒为假，直接弹「不支持文件选择」，
+   * 这就是「路径选择点不出来」的原因。选目录再扫，是宿主确实支持的做法。
+   */
+  async function addBrowserFromPicker() {
+    if (!ctx.assets || typeof ctx.assets.grantDirectory !== "function") {
+      showToast("当前宿主不支持目录选择", "err");
+      return;
+    }
+    let grant;
+    try {
+      grant = await ctx.assets.grantDirectory();
+    } catch {
+      return; // 用户取消：静默
+    }
+    const dir = grant && grant.path ? String(grant.path) : "";
+    if (!dir) return;
+    set({ browserScanning: true });
+    try {
+      await ensureScripts(ctx);
+      const root = await pluginDataDir(ctx);
+      if (!root) return;
+      const loginJs = joinPath(root, "scripts", "login.mjs");
+      const res = await withTimeout(
+        ctx.bridge.invoke("plugin_exec_run", {
+          bin: "node",
+          args: [loginJs, "--scan-dir", dir],
+          timeoutMs: 20000,
+        }),
+        25000,
+        "scan",
+      );
+      const out = String((res && res.stdout) || "").trim();
+      let parsed = null;
+      try {
+        parsed = JSON.parse(out.split("\n").filter(Boolean).pop() || "");
+      } catch {
+        parsed = null;
+      }
+      const found = parsed && Array.isArray(parsed.browsers) ? parsed.browsers : [];
+      if (!found.length) {
+        showToast("这个目录里没找到浏览器", "err");
+        return;
+      }
+      const known = new Set(mergeBrowsers(snap.browsers, snap.settings.browserOrder).map((b) => b.path.toLowerCase()));
+      const order = sortBrowsers(snap.browsers, snap.settings.browserOrder).map((b) => b.path);
+      let added = 0;
+      for (const b of found) {
+        if (!b || !b.path) continue;
+        if (known.has(b.path.toLowerCase())) continue;
+        known.add(b.path.toLowerCase());
+        order.push(b.path);
+        added += 1;
+      }
+      if (!added) {
+        showToast("这些浏览器已经在列表里了", "err");
+        return;
+      }
+      await persistSettings(ctx, { browserOrder: order });
+      showToast("已添加 " + added + " 个浏览器", "ok");
+    } catch (error) {
+      showToast(messageOf(error), "err");
+    } finally {
+      set({ browserScanning: false });
+    }
+  }
+
+  /** 从自定义列表里移除一条（只影响本插件记录的路径，不删文件）。 */
+  function removeBrowserPath(p) {
+    const order = (snap.settings.browserOrder || []).filter((x) => x !== p);
+    void persistSettings(ctx, { browserOrder: order });
+  }
+  const browserControl = (() => {
+    if (!snap.browsersLoaded) {
+      return h("p", { className: "lc-field-hint" }, "正在探测本机浏览器…");
+    }
+    if (!snap.browsers.length) {
+      return h(
+        "p",
+        { className: "lc-field-hint" },
+        "没有找到 Chrome / Edge / Chromium。登录需要其中一个，请先安装。",
+      );
+    }
+    return h(
+      "div",
+      { className: "lc-browsers" },
+      browsers.map((b, i) =>
+        h(
+          "div",
+          { className: "lc-browser", key: b.path },
+          h("span", { className: "lc-browser-rank" }, String(i + 1)),
+          h(
+            "span",
+            { className: "lc-browser-main" },
+            h(
+              "span",
+              { className: "lc-browser-name" },
+              b.name,
+              b.custom ? h("span", { className: "lc-browser-tag" }, "自定义") : null,
+            ),
+            h("span", { className: "lc-browser-path", title: b.path }, b.path),
+          ),
+          h(
+            "span",
+            { className: "lc-browser-actions" },
+            h(
+              "button",
+              {
+                type: "button",
+                className: "lc-icon-btn",
+                disabled: i === 0,
+                title: "提高优先级",
+                "aria-label": "提高 " + b.name + " 的优先级",
+                onClick: () => moveBrowser(i, -1),
+              },
+              "↑",
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                className: "lc-icon-btn",
+                disabled: i === browsers.length - 1,
+                title: "降低优先级",
+                "aria-label": "降低 " + b.name + " 的优先级",
+                onClick: () => moveBrowser(i, 1),
+              },
+              "↓",
+            ),
+            // 只有自选路径能移除；探测到的是本机真实安装，移除了下次还会扫出来
+            b.custom
+              ? h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "lc-icon-btn",
+                    title: "从列表移除",
+                    "aria-label": "移除 " + b.path,
+                    onClick: () => removeBrowserPath(b.path),
+                  },
+                  "×",
+                )
+              : null,
+          ),
+        ),
+      ),
+      h(
+        "button",
+        {
+          type: "button",
+          className: "lc-btn lc-add-browser",
+          disabled: snap.browserScanning,
+          onClick: () => void addBrowserFromPicker(),
+        },
+        snap.browserScanning ? "正在查找…" : "+ 选择一个文件夹…",
+      ),
+      h(
+        "p",
+        { className: "lc-field-hint", style: { margin: "6px 0 0" } },
+        "选包含浏览器的文件夹（例如 C:\\Program Files\\Google\\Chrome\\Application），插件会把它加进列表。",
+      ),
+    );
+  })();
+
+  return h(
+    "div",
+    { className: "lc-settings" },
+    h(
+      "p",
+      { className: "lc-settings-intro" },
+      "登录信息只保存在这台机器上；做题记录全部来自你已登录的力扣账号。",
+    ),
+
+    settingSection(
+      h,
+      "账号",
+      "在插件里登录力扣后才能读取你的学习计划与进度。",
+      [
+        h(
+          "div",
+          { className: "lc-row", key: "acct" },
+          signedIn
+            ? h("span", { className: "lc-account" }, "已登录：" + (snap.username || snap.auth.username || "（未知用户名）"))
+            : h("span", { className: "lc-field-hint" }, snap.loginPhase === "expired" ? "登录已失效" : "未登录"),
+          h("span", { className: "lc-spacer" }),
+          signedIn
+            ? h("button", { type: "button", className: "lc-btn", onClick: () => void logout(ctx) }, "退出登录")
+            : h(
+                "button",
+                {
+                  type: "button",
+                  className: "lc-btn lc-btn-primary",
+                  disabled: loginBusy,
+                  onClick: () => void startLogin(ctx),
+                },
+                loginBusy ? "登录中…" : "登录力扣",
+              ),
+        ),
+        snap.loginMessage ? h("p", { className: "lc-field-hint", key: "msg" }, snap.loginMessage) : null,
+      ],
+    ),
+
+    settingSection(
+      h,
+      "浏览器",
+      "登录时会打开列表里第一个可用的浏览器。用上下箭头调整优先级，也可以添加自定义路径。",
+      [browserControl],
+    ),
+
+    settingSection(
+      h,
+      "刷题",
+      "从力扣题目里带出的代码模板默认用哪种语言。",
+      [
+        settingField(
+          h,
+          "默认语言",
+          h(Dropdown, {
+            items: langItems,
+            value: snap.settings.defaultLang || "python3",
+            onChange: (v) => void persistSettings(ctx, { defaultLang: v }),
+          }),
+          "AI 解题和复制模板都会用这个语言。",
+        ),
+      ],
+    ),
+
+    settingSection(
+      h,
+      "AI 解题",
+      "只有点「让 AI 解题」时才会调用模型，其余时间不耗 token。",
+      [
+        settingField(
+          h,
+          "引擎",
+          h(Dropdown, {
+            items: engineItems,
+            value: snap.settings.engine || "",
+            onChange: (v) => void persistSettings(ctx, { engine: v, model: "" }),
+            emptyText: "宿主没有返回引擎",
+          }),
+          "选项来自宿主当前可用的引擎；标「不可用」的是装了但没配置好。留「自动」则用第一个可用引擎。",
+        ),
+        settingField(
+          h,
+          "模型",
+          h(Dropdown, {
+            items: modelItems,
+            value: snap.settings.model || "",
+            onChange: (v) => void persistSettings(ctx, { model: v }),
+            disabled: !entry || entry.available === false,
+            emptyText: entry ? "该引擎未报告可用模型" : "先选引擎",
+          }),
+          "留空则用该引擎的第一个可用模型。",
+        ),
+        settingField(
+          h,
+          "工作区",
+          workspaceControl,
+          "AI 解题的会话在这个目录下运行。默认是插件数据目录，免得混进某个项目的会话历史。",
+        ),
+      ],
+    ),
+
+    settingSection(h, "反馈", "遇到问题可以直接告诉作者。", [h(FeedbackSection, { key: "fb" })]),
+    h(ToastHost),
+  );
+}
+
+const CSS = `
+.lc-page { position: relative; padding: 16px 18px 28px; font-size: 13px; line-height: 1.5; color: inherit; min-height: 100%; box-sizing: border-box; }
+/* 设置区：左标签 + 右卡片两栏，与 github-trending 等插件一致。
+   颜色用自足 token，不依赖宿主 token 名（宿主改名会白底黑字）。 */
+.lc-settings {
+  --lc-text: #0a0a0a; --lc-muted2: #6b6b6b; --lc-border2: #e6e6e6;
+  --lc-surface: #ffffff; --lc-raised: #f6f7f9; --lc-control: #d4d4d4;
+  --lc-accent: #1d5fbf;
+  max-width: 1080px; margin: 0 auto; display: flex; flex-direction: column;
+  color: var(--lc-text); font-size: 14px; line-height: 1.6; container-type: inline-size;
+}
+.dark .lc-settings, .dark.lc-settings {
+  --lc-text: #f2f3f5; --lc-muted2: #a3a7ad; --lc-border2: #2a2d32;
+  --lc-surface: #17191c; --lc-raised: #1d2024; --lc-control: #3a3e44;
+  --lc-accent: #5b9bf0;
+}
+@media (prefers-color-scheme: dark) {
+  .lc-settings {
+    --lc-text: #f2f3f5; --lc-muted2: #a3a7ad; --lc-border2: #2a2d32;
+    --lc-surface: #17191c; --lc-raised: #1d2024; --lc-control: #3a3e44;
+    --lc-accent: #5b9bf0;
+  }
+}
+.lc-settings-intro { margin: 0 0 8px; font-size: 13px; color: var(--lc-muted2); }
+.lc-set-section { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 32px; padding: 26px 0; border-top: 1px solid var(--lc-border2); }
+.lc-set-section:first-of-type { border-top: 0; padding-top: 8px; }
+.lc-set-label h2 { margin: 0; font-size: 16px; font-weight: 600; line-height: 1.4; }
+.lc-set-label p { margin: 6px 0 0; font-size: 13px; line-height: 1.55; color: var(--lc-muted2); }
+.lc-set-panel { display: flex; flex-direction: column; gap: 18px; background: var(--lc-surface); border: 1px solid var(--lc-border2); border-radius: 12px; padding: 18px; }
+.lc-field { display: flex; flex-direction: column; gap: 6px; }
+.lc-field-label { font-size: 14px; font-weight: 500; }
+.lc-field-hint { margin: 0; font-size: 12px; line-height: 1.5; color: var(--lc-muted2); }
+.lc-spacer { flex: 1; }
+.lc-account { font-size: 13px; }
+.lc-settings .lc-input {
+  width: 100%; height: 36px; box-sizing: border-box; font: inherit; font-size: 13px;
+  padding: 0 12px; border-radius: 6px;
+  border: 1px solid var(--lc-control); background: var(--lc-surface); color: var(--lc-text);
+}
+.lc-settings .lc-input::placeholder { color: var(--lc-muted2); }
+.lc-settings .lc-input:focus { outline: 2px solid var(--lc-accent); outline-offset: -1px; }
+/* 多行输入：和 lc-input 同一套外观，只是允许垂直拉伸 */
+.lc-settings .lc-textarea {
+  width: 100%; box-sizing: border-box; font: inherit; font-size: 13px; line-height: 1.55;
+  padding: 9px 12px; border-radius: 6px; resize: vertical;
+  border: 1px solid var(--lc-control); background: var(--lc-surface); color: var(--lc-text);
+}
+.lc-settings .lc-textarea::placeholder { color: var(--lc-muted2); }
+.lc-settings .lc-textarea:focus { outline: 2px solid var(--lc-accent); outline-offset: -1px; }
+/* ---- 反馈区 ----
+   feedback-ui 产出的类名是「prefix-feedback-名」，prefix 是 lc。
+   这一整块之前**没有一条 CSS**，所以输入框变成浏览器默认样式、按钮变成
+   默认按钮、额度那行挤在一起——「样式和其他组件不同」就是这个原因。 */
+.lc-settings .lc-feedback-text {
+  width: 100%; box-sizing: border-box; font: inherit; font-size: 13px; line-height: 1.6;
+  padding: 9px 12px; border-radius: 6px; resize: vertical;
+  border: 1px solid var(--lc-control); background: var(--lc-surface); color: var(--lc-text);
+}
+.lc-settings .lc-feedback-text::placeholder { color: var(--lc-muted2); }
+.lc-settings .lc-feedback-text:focus { outline: 2px solid var(--lc-accent); outline-offset: -1px; }
+.lc-settings .lc-feedback-row {
+  display: flex; align-items: baseline; justify-content: space-between;
+  gap: 12px; margin-top: 6px; font-size: 12px; color: var(--lc-muted2);
+}
+.lc-settings .lc-feedback-count { font-variant-numeric: tabular-nums; flex: none; }
+.lc-settings .lc-feedback-quota { text-align: right; }
+.lc-settings .lc-feedback-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+/* <a> 当按钮用没有 <button> 的默认盒模型，补上同样的外观，否则和旁边按钮不齐。 */
+.lc-settings .lc-feedback-issue {
+  height: 36px; box-sizing: border-box; display: inline-flex; align-items: center;
+  padding: 0 14px; font-size: 13px; border-radius: 6px;
+  border: 1px solid var(--lc-control); background: var(--lc-surface);
+  color: var(--lc-text); text-decoration: none;
+}
+.lc-settings .lc-feedback-issue:hover { background: var(--lc-raised); }
+.lc-settings .lc-feedback-send {
+  height: 36px; padding: 0 14px; font-size: 13px; border-radius: 6px; font-family: inherit;
+  border: 1px solid var(--lc-accent); background: var(--lc-accent); color: #fff; cursor: pointer;
+}
+.lc-settings .lc-feedback-send:disabled { opacity: .5; cursor: default; }
+.lc-settings .lc-feedback-sent { opacity: 1; cursor: default; background: transparent; color: var(--lc-accent); }
+.lc-settings .lc-feedback-quota-retry {
+  margin-left: 6px; padding: 0; border: 0; background: none; font: inherit; font-size: 12px;
+  color: var(--lc-accent); text-decoration: underline; text-underline-offset: 2px; cursor: pointer;
+}
+.lc-settings .lc-feedback-quota-retry:disabled { opacity: .5; cursor: default; }
+.lc-settings .lc-feedback-status { margin: 10px 0 0; font-size: 12px; line-height: 1.5; }
+.lc-settings .lc-feedback-status.is-ok { color: #2f9e44; }
+.lc-settings .lc-feedback-status.is-bad { color: #d9534f; }
+.lc-settings .lc-btn {
+  height: 36px; padding: 0 14px; font-size: 13px; border-radius: 6px;
+  border: 1px solid var(--lc-control); background: var(--lc-surface); color: var(--lc-text);
+  font-family: inherit; cursor: pointer;
+}
+.lc-settings .lc-btn:hover:not(:disabled) { background: var(--lc-raised); }
+.lc-settings .lc-btn:disabled { opacity: .5; cursor: default; }
+.lc-settings .lc-btn-primary {
+  border-color: var(--lc-accent); background: var(--lc-accent); color: #fff;
+}
+.lc-settings .lc-btn-primary:hover:not(:disabled) { background: var(--lc-accent); opacity: .9; }
+.lc-settings .lc-row { margin: 0; }
+/* 路径字段：只读展示 + 选择按钮，路径只能由系统选择器产生（手打没有 grant） */
+.lc-path { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.lc-path-value {
+  flex: 1 1 220px; min-width: 0; height: 36px; box-sizing: border-box;
+  display: block; padding: 0 12px; line-height: 34px;
+  border: 1px solid var(--lc-control); border-radius: 6px;
+  background: var(--lc-raised); color: var(--lc-text); font-size: 13px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.lc-path-value.is-default { color: var(--lc-muted2); }
+.lc-path-pick { flex: none; }
+/* 浏览器列表：每行「序号 + 名称/路径 + 上下箭头」 */
+.lc-browsers { display: flex; flex-direction: column; gap: 8px; }
+.lc-browser { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid var(--lc-border2); border-radius: 8px; background: var(--lc-raised); }
+.lc-browser-rank { flex: none; width: 20px; height: 20px; border-radius: 999px; background: var(--lc-surface); border: 1px solid var(--lc-control); font-size: 11px; line-height: 18px; text-align: center; color: var(--lc-muted2); }
+.lc-browser-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.lc-browser-name { font-size: 13px; font-weight: 500; display: flex; align-items: center; gap: 6px; }
+.lc-browser-tag {
+  flex: none; font-size: 10px; font-weight: 400; line-height: 1.6; padding: 0 5px;
+  border-radius: 4px; border: 1px solid var(--lc-control); color: var(--lc-muted2);
+}
+.lc-browser-path { font-size: 11px; color: var(--lc-muted2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lc-browser-actions { flex: none; display: flex; gap: 4px; }
+.lc-add-browser { align-self: flex-start; margin-top: 2px; }
+.lc-icon-btn { width: 28px; height: 28px; padding: 0; font-size: 14px; line-height: 1; border-radius: 6px; border: 1px solid var(--lc-control); background: var(--lc-surface); color: var(--lc-text); cursor: pointer; }
+.lc-icon-btn:hover:not(:disabled) { background: var(--lc-raised); }
+.lc-icon-btn:disabled { opacity: .3; cursor: default; }
+/* 窄容器退化成上下排列 */
+@container (max-width: 720px) {
+  .lc-set-section { grid-template-columns: 1fr; gap: 12px; }
+}
+.lc-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
+.lc-toolbar-right { display: flex; align-items: center; gap: 8px; }
+.lc-title { font-size: 16px; font-weight: 600; }
+.lc-h2 { font-size: 18px; font-weight: 600; margin: 0 0 8px; }
+.lc-h3 { font-size: 13px; font-weight: 600; margin: 18px 0 8px; }
+.lc-muted, .muted { opacity: .62; }
+.lc-user { font-size: 12px; opacity: .75; }
+.lc-note { margin: 8px 0; font-size: 12px; opacity: .75; }
+.lc-error, .lc-error-banner { margin: 8px 0 12px; padding: 8px 10px; border-radius: 8px; background: rgba(217,83,79,.08); color: var(--color-text-error-primary, #d9534f); font-size: 12px; }
+.lc-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
+.lc-btn { font: inherit; font-size: 12px; padding: 6px 12px; border: 1px solid rgba(127,127,127,.22); border-radius: 8px; background: transparent; color: inherit; cursor: pointer; }
+.lc-btn:hover:not(:disabled) { background: rgba(127,127,127,.06); }
+.lc-btn:disabled { opacity: .45; cursor: default; }
+.lc-btn-primary { background: rgba(255,161,22,.18); border-color: rgba(255,161,22,.4); }
+.lc-btn-muted { opacity: .5; pointer-events: none; }
+.lc-link { font: inherit; background: none; border: 0; color: inherit; opacity: .75; cursor: pointer; padding: 0; text-decoration: underline; text-underline-offset: 2px; }
+.lc-link:hover { opacity: 1; }
+.lc-input { font: inherit; width: 100%; max-width: 520px; box-sizing: border-box; padding: 7px 10px; border: 1px solid rgba(127,127,127,.22); border-radius: 8px; background: transparent; color: inherit; }
+.lc-seg { display: inline-flex; gap: 2px; padding: 2px; border-radius: 10px; background: rgba(127,127,127,.08); margin-bottom: 14px; }
+.lc-seg-item { font: inherit; font-size: 12px; padding: 5px 10px; border: 0; border-radius: 8px; background: transparent; color: inherit; cursor: pointer; opacity: .7; }
+.lc-seg-item.is-active { background: rgba(127,127,127,.16); opacity: 1; }
+.lc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
+.lc-card { text-align: left; font: inherit; padding: 14px; border: 1px solid rgba(127,127,127,.16); border-radius: 12px; background: transparent; color: inherit; cursor: pointer; }
+.lc-card:hover { background: rgba(127,127,127,.05); }
+.lc-card-title { font-weight: 600; margin-bottom: 6px; }
+.lc-card-meta { font-size: 12px; opacity: .7; margin-bottom: 8px; }
+.lc-card-next { margin-top: 10px; font-size: 12px; opacity: .8; }
+.lc-bar { height: 6px; border-radius: 999px; background: rgba(127,127,127,.14); overflow: hidden; }
+.lc-bar-fill { height: 100%; background: #ffa116; border-radius: 999px; }
+.lc-filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; align-items: center; }
+.lc-group { margin: 14px 0 18px; }
+.lc-qlist { display: flex; flex-direction: column; gap: 4px; }
+.lc-qrow { display: flex; align-items: center; gap: 8px; text-align: left; font: inherit; padding: 8px 6px; border: 0; border-bottom: 1px solid rgba(127,127,127,.1); background: transparent; color: inherit; cursor: pointer; }
+.lc-qrow:hover { background: rgba(127,127,127,.05); }
+.lc-qtitle { flex: 1; min-width: 0; }
+.lc-badge { font-size: 11px; padding: 1px 6px; border-radius: 999px; background: rgba(127,127,127,.12); }
+.lc-badge-done { background: rgba(47,158,68,.18); }
+.lc-badge-todo { background: rgba(127,127,127,.12); }
+.lc-diff { font-size: 11px; opacity: .75; width: 1.5em; text-align: center; }
+.lc-diff-easy { color: #2f9e44; }
+.lc-diff-medium { color: #f59f00; }
+.lc-diff-hard { color: #e03131; }
+.lc-section { margin-top: 18px; }
+.lc-section-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.lc-code { margin: 0; padding: 12px; border-radius: 10px; background: rgba(127,127,127,.08); overflow: auto; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+/* 代码编辑器：和 lc-code 同一套等宽外观，但是可编辑的 textarea */
+.lc-code-editor {
+  display: block; width: 100%; box-sizing: border-box; min-height: 220px; resize: vertical;
+  margin: 0; padding: 12px; border-radius: 10px;
+  border: 1px solid rgba(127,127,127,.22); background: rgba(127,127,127,.06);
+  color: inherit; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px; line-height: 1.6; tab-size: 4;
+}
+.lc-code-editor:focus { outline: 2px solid #ffa116; outline-offset: -1px; }
+.lc-judge { margin-top: 12px; padding: 12px 14px; border-radius: 10px; border: 1px solid rgba(127,127,127,.18); }
+.lc-judge-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.lc-judge-state { font-size: 14px; font-weight: 600; }
+.lc-judge-state.is-ok { color: #2f9e44; }
+.lc-judge-state.is-bad { color: #e03131; }
+.lc-judge-count { font-size: 12px; opacity: .75; }
+.lc-judge-meta { margin: 6px 0 0; font-size: 12px; opacity: .8; }
+.lc-judge-sub { margin: 12px 0 6px; font-size: 12px; font-weight: 600; opacity: .85; }
+.lc-md { margin: 8px 0 12px; }
+.lc-md-p { margin: 0 0 10px; }
+.lc-md-h1, .lc-md-h2, .lc-md-h3 { margin: 14px 0 8px; font-weight: 600; }
+.lc-md-pre, .lc-md-code-block { margin: 0 0 12px; padding: 10px 12px; border-radius: 8px; background: rgba(127,127,127,.08); overflow: auto; white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+.lc-md-code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; background: rgba(127,127,127,.1); padding: 1px 4px; border-radius: 4px; }
+.lc-md-ul, .lc-md-ol { margin: 0 0 10px; padding-left: 1.3em; }
+.lc-md-li { margin: 2px 0; }
+.lc-md-a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
+.lc-gate { max-width: 420px; padding: 24px 8px; }
+/* 下拉：触发器和菜单都用设置区自己的 token。
+   之前菜单用 var(--color-background-primary-default, #232326)，兜底值是深色，
+   浅色主题下菜单是一块黑底，字也几乎看不见。 */
+.lc-dd { position: relative; display: inline-flex; }
+.lc-settings .lc-dd, .lc-settings .lc-dd-trigger { width: 100%; }
+.lc-dd-trigger {
+  height: 36px; box-sizing: border-box; padding: 0 12px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font: inherit; font-size: 13px; text-align: left; cursor: pointer;
+  border: 1px solid var(--lc-control); border-radius: 6px;
+  background: var(--lc-surface); color: var(--lc-text);
+}
+.lc-dd-trigger:hover:not(:disabled) { border-color: var(--lc-muted2); }
+.lc-dd-trigger:focus-visible { outline: 2px solid var(--lc-accent); outline-offset: -1px; }
+.lc-dd-trigger:disabled { opacity: .55; cursor: not-allowed; }
+.lc-dd.is-open .lc-dd-trigger { border-color: var(--lc-accent); }
+/* 值不截断就会把触发器撑开：选项里有「未做（1234）」这种长文案 */
+.lc-dd-value { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lc-dd-value.is-empty { color: var(--lc-muted2); }
+/* 箭头用 CSS 画，不用文本 "▾"：文本字号随字体走，跟 12px 的正文对不齐 */
+.lc-dd-caret {
+  flex: none; width: 6px; height: 6px; margin-top: -3px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(45deg); opacity: .55;
+}
+.lc-dd.is-open .lc-dd-caret { transform: rotate(-135deg); margin-top: 3px; }
+.lc-dd-scrim { position: fixed; inset: 0; z-index: 40; }
+.lc-dd-menu {
+  position: absolute; z-index: 50; top: calc(100% + 6px); left: 0; right: 0;
+  max-height: 260px; overflow-y: auto; padding: 4px;
+  border-radius: 8px; border: 1px solid var(--lc-border2);
+  background: var(--lc-surface); color: var(--lc-text);
+}
+.lc-dd.is-up .lc-dd-menu { top: auto; bottom: calc(100% + 6px); }
+.lc-dd-item {
+  display: flex; align-items: center; gap: 8px; width: 100%; box-sizing: border-box;
+  text-align: left; font: inherit; font-size: 13px;
+  padding: 7px 10px; border: 0; border-radius: 5px; background: transparent;
+  color: inherit; cursor: pointer; outline: none;
+}
+.lc-dd-item.is-active { background: var(--lc-raised); }
+.lc-dd-item.is-disabled { opacity: .45; cursor: default; }
+.lc-dd-item.is-disabled.is-active { background: transparent; }
+.lc-dd-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lc-dd-check { flex: none; font-size: 12px; color: var(--lc-accent); opacity: 0; }
+.lc-dd-item[aria-selected="true"] .lc-dd-check { opacity: 1; }
+.lc-dd-group { padding: 6px 10px 2px; font-size: 11px; color: var(--lc-muted2); user-select: none; }
+.lc-dd-empty { padding: 8px 10px; font-size: 12px; color: var(--lc-muted2); }
+/* Toast：必须不透明实底，半透明叠在列表文字上根本看不清。 */
+.lc-toast { position: absolute; left: 12px; right: 12px; bottom: 12px; z-index: 60; display: flex; flex-direction: column; gap: 6px; pointer-events: none; }
+.lc-toast-line {
+  padding: 9px 12px; border-radius: 8px; font-size: 12px; line-height: 1.45;
+  border: 1px solid var(--lc-border2);
+  background: var(--lc-surface); color: var(--lc-text);
+}
+.lc-toast-ok { color: #2f9e44; border-color: rgba(47,158,68,.35); }
+.lc-toast-err { color: #d9534f; border-color: rgba(217,83,79,.35); }
+`;
+
+export default function activate(ctx) {
+  appCtx = ctx;
+  const mySeq = ++activateSeq;
+
+  const cssDisposer = ctx.theme.injectCss(CSS);
+
+  ctx.ui.registerCommand({
+    key: "open",
+    title: () => "力扣：打开学习计划",
+    keywords: () => ["leetcode", "力扣", "学习计划", "刷题"],
+    run: () => ctx.ui.openCenterTab("main"),
+  });
+
+  ctx.ui.registerCommand({
+    key: "login",
+    title: () => "力扣：登录账号",
+    keywords: () => ["leetcode", "登录", "login"],
+    run: () => {
+      ctx.ui.openSettings("main");
+      void startLogin(ctx);
+    },
+  });
+
+  ctx.ui.registerCenterTab({
+    key: "main",
+    title: () => "力扣",
+    icon: Icon,
+    component: MainTab,
+  });
+
+  // 没有侧栏入口时用户根本找不到刷题页——只有命令面板能打开，等于藏起来了。
+  ctx.ui.registerSidebarNav({
+    key: "main",
+    label: () => "力扣学习计划",
+    icon: Icon,
+    order: 46,
+    badge: () => {
+      const snap = store.snap;
+      if (!snap.signedIn || !snap.ongoing.length) return null;
+      // 徽标显示「还没开始的计划有几道下一题待做」，比单纯的计划数更有用。
+      const todo = snap.ongoing.filter((p) => p.nextQuestion).length;
+      return todo > 0 ? String(todo) : null;
+    },
+    onOpen: () => ctx.ui.openCenterTab("main"),
+  });
+
+  ctx.ui.registerSettingsSection({
+    key: "main",
+    label: () => "力扣学习计划",
+    icon: Icon,
+    component: SettingsSection,
+  });
+
+  void (async () => {
+    try {
+      const savedAuth = await ctx.storage.get("auth");
+      if (mySeq !== activateSeq) return;
+      if (isAuthShape(savedAuth)) {
+        set({
+          auth: {
+            session: savedAuth.session,
+            csrf: savedAuth.csrf || "",
+            cookieHeader: savedAuth.cookieHeader || buildCookieHeader(savedAuth),
+            username: savedAuth.username || "",
+          },
+          signedIn: true,
+          username: savedAuth.username || "",
+        });
+      }
+      const savedSettings = await ctx.storage.get("settings");
+      if (mySeq !== activateSeq) return;
+      if (savedSettings && typeof savedSettings === "object") {
+        const merged = { ...DEFAULT_SETTINGS };
+        for (const key of Object.keys(DEFAULT_SETTINGS)) {
+          if (savedSettings[key] !== undefined && savedSettings[key] !== null) merged[key] = savedSettings[key];
+        }
+        set({ settings: merged, langSlug: merged.defaultLang || "python3" });
+      }
+    } catch {
+      /* defaults */
+    } finally {
+      if (mySeq === activateSeq) set({ authLoaded: true });
+    }
+    void pluginDataDir(ctx);
+    void verifySavedAuth(ctx);
+  })();
+
+  return () => {
+    activateSeq += 1;
+    fetchSeq += 1;
+    solveSeq += 1;
+    stopLoginPoll();
+    if (toastTimer) clearTimeout(toastTimer);
+    cancelSolve(ctx);
+    try {
+      cssDisposer();
+    } catch {
+      /* ignore */
+    }
+    set({ ...DEFAULT_STATE, authLoaded: false });
+  };
+}

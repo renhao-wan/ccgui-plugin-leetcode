@@ -1,0 +1,35 @@
+{
+  "id": "leetcode",
+  "name": "力扣学习计划",
+  "version": "0.1.0",
+  "sdkVersion": "^0.3",
+  "minAppVersion": "1.2.4",
+  "author": "renhao-wan",
+  "description": "登录力扣，查看我的学习计划与每题进度，浏览题面与代码模板，一键让本机 AI 解题。",
+  "repo": "renhao-wan/ccgui-plugin-leetcode",
+  "license": "MIT",
+  "icon": "docs/icon.png",
+  "keywords": [
+    "leetcode",
+    "力扣",
+    "学习计划",
+    "刷题",
+    "算法"
+  ],
+  "tier": "js",
+  "permissions": [
+    "ui:center-tab",
+    "ui:sidebar-entry",
+    "ui:settings-section",
+    "ui:command",
+    "theme",
+    "storage",
+    "plugin.storage",
+    "assets:directory",
+    "events",
+    "agent",
+    "network:leetcode.cn",
+    "network:ccgui-feedback.2653990378.workers.dev",
+    "exec:node"
+  ]
+}

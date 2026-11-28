@@ -1,0 +1,9 @@
+# 仓库统一 LF。
+#
+# main.js 是由 src/main.head.js + src/lib/*.mjs + scripts/{login,mini-ws}.mjs
+# + ccgui-plugin-shared 逐字内联生成的产物。只要有一处按平台换成 CRLF，
+# 构建结果就与 CI 不一致，`git diff --exit-code main.js` 在 Windows 上会假性失败。
+* text=auto eol=lf
+
+# 二进制素材不能被换行符规则碰到。
+*.png binary
