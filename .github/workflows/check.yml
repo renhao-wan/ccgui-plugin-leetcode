@@ -15,12 +15,8 @@ jobs:
         with:
           node-version: 20
 
-      # npm 把 GitHub git 依赖的 resolved 一律规范成 git+ssh://，本地能用是
-      # 因为开发机有 SSH key；CI 没有，npm ci 会在拉包这步直接失败。
-      # git 的 url.<base>.insteadOf 能把它改写成 https，匿名可读。
-      - name: Rewrite ssh git deps to https
-        run: git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
-
+      # npm 把 GitHub git 依赖的 resolved 写成 git+ssh://，但实际拉取走的是
+      # https 的 codeload.github.com tarball（空 cache 实测），CI 无需 SSH key。
       - name: Install dependencies
         run: npm ci
 
