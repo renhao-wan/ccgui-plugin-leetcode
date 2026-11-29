@@ -408,6 +408,25 @@ async function run() {
     assert.match(all, /53\/100/);
     assert.match(all, /renhao/);
 
+    // 分段控件：进行中 / 历史。原来这两个是裸 button，没有 role、没有 aria。
+    const segs = [];
+    walk(tree, (n) => {
+      const c = n.props && n.props.className;
+      if (typeof c === "string" && c.split(/\s+/).includes("lc-seg-item")) segs.push(n);
+    });
+    assert.equal(segs.length, 2, "计划列表应有「进行中 / 历史」两个分段项");
+    assert.deepEqual(segs.map(textOf), ["进行中（3）", "历史（0）"], "计数要落在选项文字里");
+    let box = null;
+    walk(tree, (n) => {
+      const c = n.props && n.props.className;
+      if (typeof c === "string" && c.split(/\s+/).includes("lc-seg")) box = n;
+    });
+    assert.ok(box, "分段控件应有容器 .lc-seg");
+    assert.equal(box.props.role, "group", "分段控件要有 role=group");
+    assert.ok(box.props["aria-label"], "组名不能留空");
+    assert.equal(segs[0].props["aria-pressed"], "true", "默认选中「进行中」");
+    assert.equal(segs[1].props["aria-pressed"], "false");
+
     // 点进计划详情
     clickText(tree, /热题 100/);
     flushEffects();

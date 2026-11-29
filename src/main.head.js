@@ -1158,6 +1158,7 @@ function useStore() {
  * 箭头是文本 "▾" 而不是 CSS 边框，且漏了 value / label / check / empty 四条 CSS。
  */
 const Dropdown = createDropdown(() => appCtx.react, { prefix: "lc" });
+const Segmented = createSegmented(() => appCtx.react, { prefix: "lc" });
 
 // 宿主在设置侧栏会把图标渲染两次，其中一个靠宿主塞进来的 className 里的
 // `md:hidden` 隐藏。所以 className 必须原样透传，且**不能写内联 display**——
@@ -1202,7 +1203,7 @@ function ToastHost() {
   if (!snap.toast) return null;
   return h(
     "div",
-    { className: "lc-toast" },
+    { className: "lc-toast lc-toast--panel" },
     h(
       "div",
       {
@@ -1342,28 +1343,15 @@ function PlansView() {
       ),
     ),
     snap.error ? h("div", { className: "lc-error-banner" }, snap.error) : null,
-    h(
-      "div",
-      { className: "lc-seg" },
-      h(
-        "button",
-        {
-          type: "button",
-          className: "lc-seg-item" + (snap.tab === "ON_GOING" ? " is-active" : ""),
-          onClick: () => set({ tab: "ON_GOING" }),
-        },
-        "进行中（" + snap.ongoing.length + "）",
-      ),
-      h(
-        "button",
-        {
-          type: "button",
-          className: "lc-seg-item" + (snap.tab === "HISTORY" ? " is-active" : ""),
-          onClick: () => set({ tab: "HISTORY" }),
-        },
-        "历史（" + snap.history.length + "）",
-      ),
-    ),
+    h(Segmented, {
+      ariaLabel: "计划类别",
+      value: snap.tab,
+      onChange: (v) => set({ tab: v }),
+      options: [
+        { value: "ON_GOING", label: "进行中（" + snap.ongoing.length + "）" },
+        { value: "HISTORY", label: "历史（" + snap.history.length + "）" },
+      ],
+    }),
     snap.loading && !snap.loaded
       ? h("p", { className: "lc-muted" }, "正在拉取计划…")
       : list.length === 0
@@ -1807,16 +1795,17 @@ function FeedbackSection() {
   });
   return form.render(h, {
     prefix: "lc",
-    // bare：外层由 settingSection 统一套卡片。用 section 会再套一层，
-    // 变成「卡片里还有一张卡片」，和别的设置节明显不一致。
-    variant: "bare",
+    // 默认带外壳（标题 + 说明 + 外框卡片）。力扣自己也有一份 settingSection，
+    // 但它的断点是 @container、间距是 26px，和共用层不是同一套数值；
+    // 若在这里走 bare、由 settingSection 出壳，力扣的反馈区就会和其他五个插件
+    // 在最窄的一档折叠时机上不一样（截图里能直接看出来）。
     rows: 4,
     classes: {
-      input: "",          // 用 lc-feedback-text 自带的样式，不要再叠 lc-textarea
+      input: "",          // 样式来自 lc-feedback-text（共用视觉层）
       primaryBtn: "",
       secondaryBtn: "",
-      hint: "lc-field-hint",
-      note: "lc-field-hint",
+      hint: "lc-set-field-hint",
+      note: "lc-set-field-hint",
       linkBtn: "",
       muted: "",
     },
@@ -1827,10 +1816,10 @@ function FeedbackSection() {
 function settingField(h, label, control, hint) {
   return h(
     "div",
-    { className: "lc-field" },
-    h("label", { className: "lc-field-label" }, label),
+    { className: "lc-set-field" },
+    h("label", { className: "lc-set-field-label" }, label),
     control,
-    hint ? h("p", { className: "lc-field-hint" }, hint) : null,
+    hint ? h("p", { className: "lc-set-field-hint" }, hint) : null,
   );
 }
 
@@ -2230,7 +2219,9 @@ function SettingsSection() {
       ],
     ),
 
-    settingSection(h, "反馈", "遇到问题可以直接告诉作者。", [h(FeedbackSection, { key: "fb" })]),
+    // 反馈区自带外壳（section + label + panel），不再套 settingSection，
+    // 否则会变成卡片里再套一张卡片。
+    h(FeedbackSection, { key: "fb" }),
     h(ToastHost),
   );
 }
@@ -2238,34 +2229,41 @@ function SettingsSection() {
 const CSS = `
 .lc-page { position: relative; padding: 16px 18px 28px; font-size: 13px; line-height: 1.5; color: inherit; min-height: 100%; box-sizing: border-box; }
 /* 设置区：左标签 + 右卡片两栏，与 github-trending 等插件一致。
-   颜色用自足 token，不依赖宿主 token 名（宿主改名会白底黑字）。 */
-.lc-settings {
+   颜色用自足 token，不依赖宿主 token 名（宿主改名会白底黑字）。
+   token 同时挂在主界面容器上：ToastHost 有五处挂在 .lc-page 里，
+   只在 .lc-settings 声明的话那边取不到 --lc-surface，底色静默回退成透明。 */
+.lc-page, .lc-settings {
   --lc-text: #0a0a0a; --lc-muted2: #6b6b6b; --lc-border2: #e6e6e6;
   --lc-surface: #ffffff; --lc-raised: #f6f7f9; --lc-control: #d4d4d4;
   --lc-accent: #1d5fbf;
+}
+.lc-settings {
   max-width: 1080px; margin: 0 auto; display: flex; flex-direction: column;
   color: var(--lc-text); font-size: 14px; line-height: 1.6; container-type: inline-size;
 }
-.dark .lc-settings, .dark.lc-settings {
+.dark .lc-page, .dark.lc-page, .dark .lc-settings, .dark.lc-settings {
   --lc-text: #f2f3f5; --lc-muted2: #a3a7ad; --lc-border2: #2a2d32;
   --lc-surface: #17191c; --lc-raised: #1d2024; --lc-control: #3a3e44;
   --lc-accent: #5b9bf0;
 }
 @media (prefers-color-scheme: dark) {
-  .lc-settings {
+  .lc-page, .lc-settings {
     --lc-text: #f2f3f5; --lc-muted2: #a3a7ad; --lc-border2: #2a2d32;
     --lc-surface: #17191c; --lc-raised: #1d2024; --lc-control: #3a3e44;
     --lc-accent: #5b9bf0;
   }
 }
 .lc-settings-intro { margin: 0 0 8px; font-size: 13px; color: var(--lc-muted2); }
-.lc-set-section { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 32px; padding: 26px 0; border-top: 1px solid var(--lc-border2); }
-.lc-set-section:first-of-type { border-top: 0; padding-top: 8px; }
-.lc-set-label h2 { margin: 0; font-size: 16px; font-weight: 600; line-height: 1.4; }
-.lc-set-label p { margin: 6px 0 0; font-size: 13px; line-height: 1.55; color: var(--lc-muted2); }
-.lc-set-panel { display: flex; flex-direction: column; gap: 18px; background: var(--lc-surface); border: 1px solid var(--lc-border2); border-radius: 12px; padding: 18px; }
-.lc-field { display: flex; flex-direction: column; gap: 6px; }
-.lc-field-label { font-size: 14px; font-weight: 500; }
+/* 设置页骨架来自共用视觉层 settings-style。本插件的类名原本就叫 lc-set-*，
+   与骨架产出的命名一致，所以只需换掉规则来源。 */
+${settingsCss("lc", {
+  border: "var(--lc-border2)",
+  card: "var(--lc-surface)",
+  text: "var(--lc-text)",
+  muted: "var(--lc-muted2)",
+})}
+/* 散落在设置页别处的说明文字（探测中 / 未找到浏览器 / 登录状态）。
+ * 设置骨架里的同名字段说明由 settingsCss 出，这里是骨架外的独立使用。 */
 .lc-field-hint { margin: 0; font-size: 12px; line-height: 1.5; color: var(--lc-muted2); }
 .lc-spacer { flex: 1; }
 .lc-account { font-size: 13px; }
@@ -2286,44 +2284,26 @@ const CSS = `
 .lc-settings .lc-textarea:focus { outline: 2px solid var(--lc-accent); outline-offset: -1px; }
 /* ---- 反馈区 ----
    feedback-ui 产出的类名是「prefix-feedback-名」，prefix 是 lc。
-   这一整块之前**没有一条 CSS**，所以输入框变成浏览器默认样式、按钮变成
-   默认按钮、额度那行挤在一起——「样式和其他组件不同」就是这个原因。 */
-.lc-settings .lc-feedback-text {
-  width: 100%; box-sizing: border-box; font: inherit; font-size: 13px; line-height: 1.6;
-  padding: 9px 12px; border-radius: 6px; resize: vertical;
-  border: 1px solid var(--lc-control); background: var(--lc-surface); color: var(--lc-text);
-}
-.lc-settings .lc-feedback-text::placeholder { color: var(--lc-muted2); }
-.lc-settings .lc-feedback-text:focus { outline: 2px solid var(--lc-accent); outline-offset: -1px; }
-.lc-settings .lc-feedback-row {
-  display: flex; align-items: baseline; justify-content: space-between;
-  gap: 12px; margin-top: 6px; font-size: 12px; color: var(--lc-muted2);
-}
-.lc-settings .lc-feedback-count { font-variant-numeric: tabular-nums; flex: none; }
-.lc-settings .lc-feedback-quota { text-align: right; }
-.lc-settings .lc-feedback-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
-/* <a> 当按钮用没有 <button> 的默认盒模型，补上同样的外观，否则和旁边按钮不齐。 */
-.lc-settings .lc-feedback-issue {
-  height: 36px; box-sizing: border-box; display: inline-flex; align-items: center;
-  padding: 0 14px; font-size: 13px; border-radius: 6px;
-  border: 1px solid var(--lc-control); background: var(--lc-surface);
-  color: var(--lc-text); text-decoration: none;
-}
-.lc-settings .lc-feedback-issue:hover { background: var(--lc-raised); }
-.lc-settings .lc-feedback-send {
-  height: 36px; padding: 0 14px; font-size: 13px; border-radius: 6px; font-family: inherit;
-  border: 1px solid var(--lc-accent); background: var(--lc-accent); color: #fff; cursor: pointer;
-}
-.lc-settings .lc-feedback-send:disabled { opacity: .5; cursor: default; }
-.lc-settings .lc-feedback-sent { opacity: 1; cursor: default; background: transparent; color: var(--lc-accent); }
-.lc-settings .lc-feedback-quota-retry {
-  margin-left: 6px; padding: 0; border: 0; background: none; font: inherit; font-size: 12px;
-  color: var(--lc-accent); text-decoration: underline; text-underline-offset: 2px; cursor: pointer;
-}
-.lc-settings .lc-feedback-quota-retry:disabled { opacity: .5; cursor: default; }
-.lc-settings .lc-feedback-status { margin: 10px 0 0; font-size: 12px; line-height: 1.5; }
-.lc-settings .lc-feedback-status.is-ok { color: #2f9e44; }
-.lc-settings .lc-feedback-status.is-bad { color: #d9534f; }
+   这一整块曾经**没有一条 CSS**，所以输入框变成浏览器默认样式、按钮变成
+   默认按钮——「样式和其他组件不同」最初就是这里。
+   尺寸、hover、焦点环、成功态现在由共用视觉层生成；
+   scope 把选择器限定在 .lc-settings 内，不影响同页其它区域。 */
+${feedbackCss("lc", {
+  // 与页面里其余 .lc-set-section 取同一批 token：边框用 --lc-border2 而不是
+  // 共用层的中性兜底，否则反馈区那张卡片会比上面几节的颜色深一档。
+  border: "var(--lc-border2)",
+  surface: "var(--lc-surface)",
+  // 外框卡片底。不传就会走兜底的 #ffffff，深色主题下变成一块白板。
+  card: "var(--lc-surface)",
+  raised: "var(--lc-raised)",
+  text: "var(--lc-text)",
+  muted: "var(--lc-muted2)",
+  accent: "var(--lc-accent)",
+  ok: "#2f9e44",
+  bad: "#d9534f",
+  radius: "6px",
+  scope: ".lc-settings",
+})}
 .lc-settings .lc-btn {
   height: 36px; padding: 0 14px; font-size: 13px; border-radius: 6px;
   border: 1px solid var(--lc-control); background: var(--lc-surface); color: var(--lc-text);
@@ -2387,7 +2367,7 @@ const CSS = `
 .lc-input { font: inherit; width: 100%; max-width: 520px; box-sizing: border-box; padding: 7px 10px; border: 1px solid rgba(127,127,127,.22); border-radius: 8px; background: transparent; color: inherit; }
 .lc-seg { display: inline-flex; gap: 2px; padding: 2px; border-radius: 10px; background: rgba(127,127,127,.08); margin-bottom: 14px; }
 .lc-seg-item { font: inherit; font-size: 12px; padding: 5px 10px; border: 0; border-radius: 8px; background: transparent; color: inherit; cursor: pointer; opacity: .7; }
-.lc-seg-item.is-active { background: rgba(127,127,127,.16); opacity: 1; }
+.lc-seg-item.is-on { background: rgba(127,127,127,.16); opacity: 1; }
 .lc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
 .lc-card { text-align: left; font: inherit; padding: 14px; border: 1px solid rgba(127,127,127,.16); border-radius: 12px; background: transparent; color: inherit; cursor: pointer; }
 .lc-card:hover { background: rgba(127,127,127,.05); }
@@ -2430,13 +2410,15 @@ const CSS = `
 .lc-judge-meta { margin: 6px 0 0; font-size: 12px; opacity: .8; }
 .lc-judge-sub { margin: 12px 0 6px; font-size: 12px; font-weight: 600; opacity: .85; }
 .lc-md { margin: 8px 0 12px; }
-.lc-md-p { margin: 0 0 10px; }
-.lc-md-h1, .lc-md-h2, .lc-md-h3 { margin: 14px 0 8px; font-weight: 600; }
-.lc-md-pre, .lc-md-code-block { margin: 0 0 12px; padding: 10px 12px; border-radius: 8px; background: rgba(127,127,127,.08); overflow: auto; white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
-.lc-md-code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; background: rgba(127,127,127,.1); padding: 1px 4px; border-radius: 4px; }
-.lc-md-ul, .lc-md-ol { margin: 0 0 10px; padding-left: 1.3em; }
-.lc-md-li { margin: 2px 0; }
-.lc-md-a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
+/* 题目正文的 Markdown 排版来自共用层。此前只写了 h1~h3，h4~h6、表格、
+ * 引用块、分隔线都没有规则——同一份 renderMarkdown 在三个插件里长得不一样。 */
+${markdownCss("lc", {
+  border: "var(--lc-border2)",
+  raised: "rgba(127,127,127,.08)",
+  muted: "var(--lc-muted2)",
+  accent: "var(--lc-accent)",
+  fontSize: "13px",
+})}
 .lc-gate { max-width: 420px; padding: 24px 8px; }
 /* 下拉：触发器和菜单都用设置区自己的 token。
    之前菜单用 var(--color-background-primary-default, #232326)，兜底值是深色，
@@ -2488,14 +2470,19 @@ const CSS = `
 .lc-dd-group { padding: 6px 10px 2px; font-size: 11px; color: var(--lc-muted2); user-select: none; }
 .lc-dd-empty { padding: 8px 10px; font-size: 12px; color: var(--lc-muted2); }
 /* Toast：必须不透明实底，半透明叠在列表文字上根本看不清。 */
-.lc-toast { position: absolute; left: 12px; right: 12px; bottom: 12px; z-index: 60; display: flex; flex-direction: column; gap: 6px; pointer-events: none; }
-.lc-toast-line {
-  padding: 9px 12px; border-radius: 8px; font-size: 12px; line-height: 1.45;
-  border: 1px solid var(--lc-border2);
-  background: var(--lc-surface); color: var(--lc-text);
-}
-.lc-toast-ok { color: #2f9e44; border-color: rgba(47,158,68,.35); }
-.lc-toast-err { color: #d9534f; border-color: rgba(217,83,79,.35); }
+/* 操作反馈：盒子与两态来自共用层。原来两态的描边色是写死的 rgba，
+ * 且没有深色主题下的底色覆盖。 */
+${toastCss("lc", {
+  border: "var(--lc-border2)",
+  surface: "var(--lc-surface)",
+  darkSurface: "#17191c",
+  text: "var(--lc-text)",
+  ok: "#2f9e44",
+  bad: "#d9534f",
+  fontSize: "12px",
+  zIndex: "60",
+  names: { ok: "lc-toast-ok", err: "lc-toast-err" },
+})}
 `;
 
 export default function activate(ctx) {
