@@ -640,6 +640,25 @@ async function run() {
     dispose();
   }
 
+  // ---- 主题变量：主界面必须用自足 token，且不依赖 color-mix() ----
+  // 宿主是 Electron，Chromium 版本不由我们决定。color-mix() 要 Chromium 111+，
+  // 不支持的版本会把整条声明丢掉——底色静默变透明、边框消失，而构建与单测全绿。
+  // 用固定 rgba 是等价的，且没有版本下限。
+  {
+    const { ctx, dispose } = await boot({ signedIn: true });
+    const css = ctx.__css || "";
+    // 剥掉注释再看，否则注释里提到 color-mix 会误报。
+    const code = css.replace(/\/\*[\s\S]*?\*\//g, "");
+    assert.ok(!/color-mix\s*\(/.test(code), "CSS 里不能用 color-mix()：宿主 Chromium 版本不确定，改用固定 rgba");
+    // 深色主题必须重定义，否则 token 缺失时浅色值会漏到深色底上。
+    assert.match(code, /\.dark[^{]*\.lc-page[^{]*\{[^}]*--lc-surface/, "深色主题没有重定义 lc-page 的 token");
+    // 裸品牌色只允许出现在 token 定义里（--lc-brand: #ffa116），其余一律走 var()。
+    const nakedOrange = (code.match(/:\s*#ffa116/g) || []).length;
+    const brandDecls = (code.match(/--lc-brand\s*:\s*#ffa116/g) || []).length;
+    assert.equal(nakedOrange, brandDecls, "主界面样式里有硬编码 #ffa116，应该用 var(--lc-brand)");
+    dispose();
+  }
+
   process.stdout.write("smoke ok\n");
 }
 

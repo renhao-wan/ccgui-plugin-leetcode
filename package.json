@@ -17,7 +17,8 @@
     "icon": "node scripts/make-icon.mjs",
     "check": "npm run build && npm test && npm run smoke && npm run validate",
     "shared:check": "shared-version",
-    "live:check": "node scripts/live-check.mjs"
+    "live:check": "node scripts/live-check.mjs",
+    "preview": "node scripts/preview.mjs --shot"
   },
   "engines": {
     "node": ">=18"

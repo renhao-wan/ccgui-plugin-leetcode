@@ -4360,18 +4360,23 @@ function PlanCard(props) {
       className: "lc-card",
       onClick: () => props.onOpen(item.slug),
     },
-    h("div", { className: "lc-card-title" }, item.name),
+    h(
+      "div",
+      { className: "lc-card-head" },
+      h("div", { className: "lc-card-title" }, item.name),
+      item.premiumOnly ? h("span", { className: "lc-badge lc-badge-premium" }, "会员") : null,
+    ),
     h(
       "div",
       { className: "lc-card-meta" },
-      progressLabel(item.finishedQuestionNum, item.questionNum) + " · " + pct + "%",
+      h("span", null, progressLabel(item.finishedQuestionNum, item.questionNum) + " 题"),
+      h("span", { className: "lc-card-pct" }, pct + "%"),
     ),
     h(ProgressBar, { percent: pct }),
     item.nextQuestion
       ? h(
           "div",
           { className: "lc-card-next" },
-          "下一题：",
           item.nextQuestion.questionFrontendId ? item.nextQuestion.questionFrontendId + ". " : "",
           item.nextQuestion.title,
         )
@@ -4543,11 +4548,16 @@ function PlanDetailView() {
       "div",
       { className: "lc-toolbar" },
       h(
-        "button",
-        { type: "button", className: "lc-link", onClick: () => set({ view: "plans", planDetail: null }) },
-        "← 我的计划",
+        "div",
+        { className: "lc-crumb" },
+        h(
+          "button",
+          { type: "button", className: "lc-link", onClick: () => set({ view: "plans", planDetail: null }) },
+          "我的计划",
+        ),
+        h("span", { className: "lc-crumb-sep", "aria-hidden": "true" }, "/"),
+        h("span", { className: "lc-crumb-now" }, detail.name || detail.slug),
       ),
-      h("div", { className: "lc-title" }, detail.name || detail.slug),
     ),
     h(
       "div",
@@ -4577,8 +4587,11 @@ function PlanDetailView() {
         value: snap.difficultyFilter,
         onChange: (v) => set({ difficultyFilter: v }),
       }),
+      h("span", { className: "lc-filter-count" }, filtered.length + " / " + allQs.length),
     ),
-    h("p", { className: "lc-muted" }, "共 " + allQs.length + " 题，当前显示 " + filtered.length + " 题"),
+    groups.length === 0
+      ? h("p", { className: "lc-muted" }, "这个计划里还没有题目。")
+      : null,
     groups.map((g) => {
       const qs = filterQuestions(g.questions || [], {
         keyword: snap.keyword,
@@ -4680,31 +4693,51 @@ function QuestionView() {
       "div",
       { className: "lc-toolbar" },
       h(
-        "button",
-        {
-          type: "button",
-          className: "lc-link",
-          onClick: () =>
-            set({
-              view: snap.planDetail ? "plan" : "plans",
-              question: null,
-              solveText: "",
-              solveError: "",
-            }),
-        },
-        "← 返回",
-      ),
+        "div",
+        { className: "lc-crumb" },
+        h(
+          "button",
+          {
+            type: "button",
+            className: "lc-link",
+            onClick: () =>
+              set({
+                view: snap.planDetail ? "plan" : "plans",
+                question: null,
+                solveText: "",
+                solveError: "",
+              }),
+          },
+          snap.planDetail ? (snap.planDetail.name || "计划") : "我的计划",
+        ),
+        h("span", { className: "lc-crumb-sep", "aria-hidden": "true" }, "/"),
+        h(
+          "span",
+          { className: "lc-crumb-now" },
+          (q.questionFrontendId ? q.questionFrontendId + ". " : "") +
+            (q.translatedTitle || q.title || snap.questionSlug),
+        ),      ),
       h(
         "div",
-        { className: "lc-title" },
-        (q.translatedTitle || q.title || snap.questionSlug) +
-          (q.difficulty ? " · " + q.difficulty : ""),
+        { className: "lc-qhead-tags" },
+        q.difficulty
+          ? h(
+              "span",
+              { className: "lc-tag lc-tag-" + String(q.difficulty).toLowerCase() },
+              q.difficulty === "EASY" ? "简单" : q.difficulty === "HARD" ? "困难" : "中等",
+            )
+          : null,
+        Array.isArray(q.topicTags)
+          ? q.topicTags.slice(0, 3).map((t) =>
+              h("span", { key: t.slug || t.name, className: "lc-tag" }, t.translatedName || t.name),
+            )
+          : null,
       ),
     ),
     h("div", { className: "lc-md" }, renderMarkdown(h, contentMd, { prefix: "lc" })),
     h(
       "div",
-      { className: "lc-section" },
+      { className: "lc-section lc-section-first" },
       h(
         "div",
         { className: "lc-section-head" },
@@ -4794,24 +4827,34 @@ function QuestionView() {
       { className: "lc-section" },
       h(
         "div",
-        { className: "lc-row" },
+        { className: "lc-solve-head" },
         h(
-          "button",
-          {
-            type: "button",
-            className: "lc-btn",
-            disabled: snap.solving,
-            onClick: () => void startSolve(ctx),
-          },
-          snap.solving ? "AI 解题中…" : "让 AI 解这道题",
+          "div",
+          { className: "lc-solve-title" },
+          h("h3", { className: "lc-h3" }, "AI 解题"),
+          h("p", { className: "lc-solve-desc" }, "把题面和当前语言模板交给本机 AI 生成解法。不会自动提交，要交到力扣需自己点上面的「提交」。"),
         ),
-        snap.solving
-          ? h(
-              "button",
-              { type: "button", className: "lc-btn", onClick: () => cancelSolve(ctx) },
-              "停止",
-            )
-          : null,
+        h(
+          "div",
+          { className: "lc-solve-actions" },
+          h(
+            "button",
+            {
+              type: "button",
+              className: "lc-btn",
+              disabled: snap.solving,
+              onClick: () => void startSolve(ctx),
+            },
+            snap.solving ? "AI 解题中…" : "让 AI 解这道题",
+          ),
+          snap.solving
+            ? h(
+                "button",
+                { type: "button", className: "lc-btn", onClick: () => cancelSolve(ctx) },
+                "停止",
+              )
+            : null,
+        ),
       ),
     ),
     snap.solveText || snap.solving
@@ -4902,7 +4945,7 @@ function judgeResultPanel(h, r) {
     rows.push(h("pre", { className: "lc-code" }, r.stdout));
   }
 
-  return h("div", { className: "lc-judge" }, rows);
+  return h("div", { className: "lc-judge " + (r.ok ? "is-ok" : "is-bad") }, rows);
 }
 
 function MainTab() {
@@ -5359,15 +5402,27 @@ function SettingsSection() {
 }
 
 const CSS = `
-.lc-page { position: relative; padding: 16px 18px 28px; font-size: 13px; line-height: 1.5; color: inherit; min-height: 100%; box-sizing: border-box; }
+.lc-page { position: relative; padding: 20px 22px 32px; font-size: 13px; line-height: 1.55; color: inherit; min-height: 100%; box-sizing: border-box; }
+/* 宽屏下限宽：之前没有 max-width，1040px 面板里一行卡片能拉到 1000px 宽，
+   每张卡片里就一行字，视觉上散成一片。 */
+.lc-page { max-width: 960px; margin: 0 auto; }
 /* 设置区：左标签 + 右卡片两栏，与 github-trending 等插件一致。
    颜色用自足 token，不依赖宿主 token 名（宿主改名会白底黑字）。
    token 同时挂在主界面容器上：ToastHost 有五处挂在 .lc-page 里，
    只在 .lc-settings 声明的话那边取不到 --lc-surface，底色静默回退成透明。 */
 .lc-page, .lc-settings {
-  --lc-text: #0a0a0a; --lc-muted2: #6b6b6b; --lc-border2: #e6e6e6;
-  --lc-surface: #ffffff; --lc-raised: #f6f7f9; --lc-control: #d4d4d4;
-  --lc-accent: #1d5fbf;
+  /* 一套冷灰 + 一个品牌色。之前主界面用 rgba(127,127,127,.xx) 灰阶、
+     设置页用这些 token，两套体系并存，同一个页面里灰的深浅对不上；
+     强调色还同时有蓝 #1d5fbf、橙 #ffa116、橙 #f59f00 三种，按钮和进度条
+     颜色互不相干。现在全部收敛到下面这几个：
+       --lc-brand  力扣品牌橙，只做填充（进度条、主按钮底、选中态）
+       --lc-accent 同色系的深一档，做文字与描边，保证浅底上的对比度 */
+  --lc-text: #14161a; --lc-muted2: #6b7280; --lc-border2: #e5e7eb;
+  --lc-surface: #ffffff; --lc-raised: #f6f7f9; --lc-control: #d7dae0;
+  --lc-brand: #ffa116; --lc-accent: #c2680a;
+  --lc-ok: #2f9e44; --lc-bad: #d93f3f;
+  --lc-shadow: 0 1px 2px rgba(16,24,40,.05), 0 1px 3px rgba(16,24,40,.06);
+  --lc-shadow-hover: 0 2px 4px rgba(16,24,40,.06), 0 4px 12px rgba(16,24,40,.08);
 }
 .lc-settings {
   max-width: 1080px; margin: 0 auto; display: flex; flex-direction: column;
@@ -5376,13 +5431,19 @@ const CSS = `
 .dark .lc-page, .dark.lc-page, .dark .lc-settings, .dark.lc-settings {
   --lc-text: #f2f3f5; --lc-muted2: #a3a7ad; --lc-border2: #2a2d32;
   --lc-surface: #17191c; --lc-raised: #1d2024; --lc-control: #3a3e44;
-  --lc-accent: #5b9bf0;
+  --lc-brand: #ffa116; --lc-accent: #f2a65a;
+  --lc-ok: #51cf66; --lc-bad: #ff6b6b;
+  --lc-shadow: 0 1px 2px rgba(0,0,0,.4);
+  --lc-shadow-hover: 0 2px 4px rgba(0,0,0,.45), 0 6px 16px rgba(0,0,0,.35);
 }
 @media (prefers-color-scheme: dark) {
   .lc-page, .lc-settings {
     --lc-text: #f2f3f5; --lc-muted2: #a3a7ad; --lc-border2: #2a2d32;
     --lc-surface: #17191c; --lc-raised: #1d2024; --lc-control: #3a3e44;
-    --lc-accent: #5b9bf0;
+    --lc-brand: #ffa116; --lc-accent: #f2a65a;
+    --lc-ok: #51cf66; --lc-bad: #ff6b6b;
+    --lc-shadow: 0 1px 2px rgba(0,0,0,.4);
+    --lc-shadow-hover: 0 2px 4px rgba(0,0,0,.45), 0 6px 16px rgba(0,0,0,.35);
   }
 }
 .lc-settings-intro { margin: 0 0 8px; font-size: 13px; color: var(--lc-muted2); }
@@ -5479,68 +5540,219 @@ ${feedbackCss("lc", {
 @container (max-width: 720px) {
   .lc-set-section { grid-template-columns: 1fr; gap: 12px; }
 }
-.lc-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
-.lc-toolbar-right { display: flex; align-items: center; gap: 8px; }
-.lc-title { font-size: 16px; font-weight: 600; }
-.lc-h2 { font-size: 18px; font-weight: 600; margin: 0 0 8px; }
-.lc-h3 { font-size: 13px; font-weight: 600; margin: 18px 0 8px; }
-.lc-muted, .muted { opacity: .62; }
-.lc-user { font-size: 12px; opacity: .75; }
-.lc-note { margin: 8px 0; font-size: 12px; opacity: .75; }
-.lc-error, .lc-error-banner { margin: 8px 0 12px; padding: 8px 10px; border-radius: 8px; background: rgba(217,83,79,.08); color: var(--color-text-error-primary, #d9534f); font-size: 12px; }
-.lc-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
-.lc-btn { font: inherit; font-size: 12px; padding: 6px 12px; border: 1px solid rgba(127,127,127,.22); border-radius: 8px; background: transparent; color: inherit; cursor: pointer; }
-.lc-btn:hover:not(:disabled) { background: rgba(127,127,127,.06); }
-.lc-btn:disabled { opacity: .45; cursor: default; }
-.lc-btn-primary { background: rgba(255,161,22,.18); border-color: rgba(255,161,22,.4); }
-.lc-btn-muted { opacity: .5; pointer-events: none; }
-.lc-link { font: inherit; background: none; border: 0; color: inherit; opacity: .75; cursor: pointer; padding: 0; text-decoration: underline; text-underline-offset: 2px; }
-.lc-link:hover { opacity: 1; }
-.lc-input { font: inherit; width: 100%; max-width: 520px; box-sizing: border-box; padding: 7px 10px; border: 1px solid rgba(127,127,127,.22); border-radius: 8px; background: transparent; color: inherit; }
-.lc-seg { display: inline-flex; gap: 2px; padding: 2px; border-radius: 10px; background: rgba(127,127,127,.08); margin-bottom: 14px; }
-.lc-seg-item { font: inherit; font-size: 12px; padding: 5px 10px; border: 0; border-radius: 8px; background: transparent; color: inherit; cursor: pointer; opacity: .7; }
-.lc-seg-item.is-on { background: rgba(127,127,127,.16); opacity: 1; }
-.lc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
-.lc-card { text-align: left; font: inherit; padding: 14px; border: 1px solid rgba(127,127,127,.16); border-radius: 12px; background: transparent; color: inherit; cursor: pointer; }
-.lc-card:hover { background: rgba(127,127,127,.05); }
-.lc-card-title { font-weight: 600; margin-bottom: 6px; }
-.lc-card-meta { font-size: 12px; opacity: .7; margin-bottom: 8px; }
-.lc-card-next { margin-top: 10px; font-size: 12px; opacity: .8; }
-.lc-bar { height: 6px; border-radius: 999px; background: rgba(127,127,127,.14); overflow: hidden; }
-.lc-bar-fill { height: 100%; background: #ffa116; border-radius: 999px; }
-.lc-filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; align-items: center; }
-.lc-group { margin: 14px 0 18px; }
-.lc-qlist { display: flex; flex-direction: column; gap: 4px; }
-.lc-qrow { display: flex; align-items: center; gap: 8px; text-align: left; font: inherit; padding: 8px 6px; border: 0; border-bottom: 1px solid rgba(127,127,127,.1); background: transparent; color: inherit; cursor: pointer; }
-.lc-qrow:hover { background: rgba(127,127,127,.05); }
-.lc-qtitle { flex: 1; min-width: 0; }
-.lc-badge { font-size: 11px; padding: 1px 6px; border-radius: 999px; background: rgba(127,127,127,.12); }
-.lc-badge-done { background: rgba(47,158,68,.18); }
-.lc-badge-todo { background: rgba(127,127,127,.12); }
-.lc-diff { font-size: 11px; opacity: .75; width: 1.5em; text-align: center; }
-.lc-diff-easy { color: #2f9e44; }
-.lc-diff-medium { color: #f59f00; }
-.lc-diff-hard { color: #e03131; }
-.lc-section { margin-top: 18px; }
-.lc-section-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.lc-code { margin: 0; padding: 12px; border-radius: 10px; background: rgba(127,127,127,.08); overflow: auto; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
-/* 代码编辑器：和 lc-code 同一套等宽外观，但是可编辑的 textarea */
-.lc-code-editor {
-  display: block; width: 100%; box-sizing: border-box; min-height: 220px; resize: vertical;
-  margin: 0; padding: 12px; border-radius: 10px;
-  border: 1px solid rgba(127,127,127,.22); background: rgba(127,127,127,.06);
-  color: inherit; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12px; line-height: 1.6; tab-size: 4;
+/* ---- 主界面 ---- */
+/* 小标题（工具条左侧的标题、分组标题、区块标题）统一用一套字重与间距，
+   不再让每个视图各写一个 margin。 */
+.lc-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }
+.lc-toolbar-right { display: flex; align-items: center; gap: 10px; }
+.lc-title { font-size: 17px; font-weight: 650; letter-spacing: -.011em; color: var(--lc-text); }
+.lc-h2 { font-size: 18px; font-weight: 650; letter-spacing: -.012em; margin: 0 0 10px; color: var(--lc-text); }
+/* 分组标题用大写间距的小号字；但「代码」「AI 题解」这种区块标题要重一些，
+   见下面 .lc-section-head .lc-h3 的覆盖。 */
+.lc-h3 { font-size: 12px; font-weight: 600; letter-spacing: .04em; margin: 0 0 10px; color: var(--lc-muted2); }
+/* muted 用颜色 token，不用 opacity：opacity 会把深色主题里的文字也一起压暗，
+   而 muted 本来就该跟着主题换色。 */
+.lc-muted, .muted { color: var(--lc-muted2); }
+.lc-user { font-size: 12px; color: var(--lc-muted2); }
+.lc-note { margin: 8px 0; font-size: 12px; color: var(--lc-muted2); }
+/* 错误横幅：左侧一条实色竖线比整块淡底色更容易在扫读时被注意到，
+   也不用依赖宿主 --color-text-error-primary（宿主改名就丢色）。
+   底色用固定 rgba 而不是 color-mix()：宿主是 Electron，Chromium 版本
+   不由我们决定，color-mix 要 111+，不认的浏览器会整条声明丢掉、背景变透明。 */
+.lc-error, .lc-error-banner {
+  margin: 10px 0 14px; padding: 9px 12px 9px 13px; border-radius: 8px;
+  border-left: 3px solid var(--lc-bad);
+  background: rgba(217,63,63,.08);
+  color: var(--lc-bad); font-size: 12px; line-height: 1.55;
 }
-.lc-code-editor:focus { outline: 2px solid #ffa116; outline-offset: -1px; }
-.lc-judge { margin-top: 12px; padding: 12px 14px; border-radius: 10px; border: 1px solid rgba(127,127,127,.18); }
+.lc-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 12px 0; }
+/* 主界面的按钮：三档（主 / 次 / 文字）。主按钮只用在「运行」这种推进流程的
+   动作上，其余一律次按钮——之前主次都用橙，页面上同时亮着两个重点。
+   过渡加在 background / border-color / transform 上，按下时轻微下沉。 */
+.lc-btn {
+  font: inherit; font-size: 12.5px; line-height: 1.2; padding: 7px 13px;
+  border: 1px solid var(--lc-control); border-radius: 7px;
+  background: var(--lc-surface); color: var(--lc-text); cursor: pointer;
+  transition: background-color .16s ease, border-color .16s ease, transform .08s ease, box-shadow .16s ease;
+}
+.lc-btn:hover:not(:disabled) { background: var(--lc-raised); border-color: var(--lc-muted2); }
+.lc-btn:active:not(:disabled) { transform: translateY(1px); }
+.lc-btn:focus-visible { outline: 2px solid var(--lc-accent); outline-offset: 1px; }
+.lc-btn:disabled { opacity: .45; cursor: default; }
+.lc-btn-primary { background: var(--lc-brand); border-color: var(--lc-brand); color: #2a1a00; font-weight: 600; }
+.lc-btn-primary:hover:not(:disabled) { background: #f0940a; border-color: #f0940a; }
+.lc-btn-muted { opacity: .5; pointer-events: none; }
+/* 返回 / 面包屑这类导航动作不做成带框按钮——它不推进流程，做成按钮会和
+   「运行测试用例」抢注意力。悬停时给一条下划线提示可点。 */
+.lc-link {
+  font: inherit; font-size: 12.5px; background: none; border: 0; padding: 2px 0;
+  color: var(--lc-muted2); cursor: pointer; text-decoration: none;
+  transition: color .16s ease;
+}
+.lc-link:hover { color: var(--lc-text); }
+.lc-link:focus-visible { outline: 2px solid var(--lc-accent); outline-offset: 2px; border-radius: 3px; }
+.lc-input {
+  font: inherit; font-size: 13px; width: 100%; max-width: 320px; box-sizing: border-box;
+  height: 32px; padding: 0 11px; border: 1px solid var(--lc-control); border-radius: 7px;
+  background: var(--lc-surface); color: var(--lc-text);
+  transition: border-color .16s ease, box-shadow .16s ease;
+}
+.lc-input::placeholder { color: var(--lc-muted2); }
+.lc-input:hover { border-color: var(--lc-muted2); }
+.lc-input:focus { outline: 2px solid var(--lc-accent); outline-offset: 1px; border-color: var(--lc-accent); }
+/* 分段控件：底槽用 raised，选中项用 surface + 阴影浮起来，
+   而不是靠一层更深的灰——深灰在深色主题里会糊成一片。 */
+.lc-seg { display: inline-flex; gap: 2px; padding: 3px; border-radius: 9px; background: var(--lc-raised); margin-bottom: 16px; }
+.lc-seg-item {
+  font: inherit; font-size: 12.5px; padding: 5px 12px; border: 0; border-radius: 7px;
+  background: transparent; color: var(--lc-muted2); cursor: pointer;
+  transition: background-color .16s ease, color .16s ease, box-shadow .16s ease;
+}
+.lc-seg-item:hover { color: var(--lc-text); }
+.lc-seg-item.is-on { background: var(--lc-surface); color: var(--lc-text); font-weight: 600; box-shadow: var(--lc-shadow); }
+.lc-seg-item:focus-visible { outline: 2px solid var(--lc-accent); outline-offset: 1px; }
+/* ---- 计划卡片 ---- */
+.lc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; }
+/* 卡片：之前是透明底 + 一圈淡边，跟页面底几乎同一层，看不出是「可点的块」。
+   现在给实底 + 极轻的投影：只在需要表达「浮在页面上」时才用投影。 */
+.lc-card {
+  display: flex; flex-direction: column; gap: 0;
+  text-align: left; font: inherit; padding: 15px 16px 14px;
+  border: 1px solid var(--lc-border2); border-radius: 12px;
+  background: var(--lc-surface); color: var(--lc-text); cursor: pointer;
+  box-shadow: var(--lc-shadow);
+  transition: border-color .16s ease, box-shadow .16s ease, transform .16s ease;
+}
+.lc-card:hover { border-color: var(--lc-brand); box-shadow: var(--lc-shadow-hover); transform: translateY(-1px); }
+.lc-card:active { transform: translateY(0); box-shadow: var(--lc-shadow); }
+.lc-card:focus-visible { outline: 2px solid var(--lc-accent); outline-offset: 2px; }
+.lc-card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 3px; }
+.lc-card-head .lc-card-title { margin-bottom: 0; }
+.lc-badge-premium { flex: none; border-color: rgba(255,161,22,.45); color: var(--lc-accent); }
+.lc-card-title { font-size: 14px; font-weight: 600; letter-spacing: -.006em; margin-bottom: 3px; }
+/* 进度数字用等宽数字，三张卡片并排时百分位不会左右跳 */
+.lc-card-meta { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--lc-muted2); margin-bottom: 9px; font-variant-numeric: tabular-nums; }
+.lc-card-pct { font-weight: 600; color: var(--lc-text); }
+/* 「下一题」区块贴底：三张卡片高度由 grid 拉齐，内容长短不一时
+   底部的这一行要落在同一条线上，否则第三张卡片下方会空出一块。 */
+.lc-card-next {
+  margin-top: auto; padding-top: 11px; border-top: 1px solid var(--lc-border2);
+  font-size: 12px; color: var(--lc-muted2); line-height: 1.45;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.lc-card-next::before { content: "下一题"; display: block; font-size: 11px; letter-spacing: .03em; opacity: .75; margin-bottom: 2px; }
+.lc-card-next.muted { color: var(--lc-muted2); opacity: .55; }
+.lc-card-next.muted::before { content: none; }
+.lc-bar { height: 5px; border-radius: 999px; background: var(--lc-raised); overflow: hidden; }
+.lc-bar-fill { height: 100%; background: var(--lc-brand); border-radius: 999px; transition: width .3s ease; }
+/* ---- 计划详情 ---- */
+.lc-filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center; }
+.lc-filters .lc-input { flex: 1 1 200px; max-width: none; }
+.lc-filters .lc-dd { flex: none; }
+.lc-filters .lc-dd-trigger { height: 32px; font-size: 12.5px; padding: 0 11px; border-radius: 7px; }
+/* 筛选结果的计数贴在右侧，不占一行：一行「共 5 题，当前显示 5 题」的说明
+   在窄屏会折成两行，而且和上面的筛选器是同一句话的两半。 */
+.lc-filter-count { margin-left: auto; font-size: 12px; color: var(--lc-muted2); font-variant-numeric: tabular-nums; }
+/* 面包屑：返回动作 + 当前标题在同一行，当前项加粗，用 / 分隔。 */
+.lc-crumb { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.lc-crumb-sep { color: var(--lc-muted2); opacity: .6; font-size: 12px; }
+.lc-crumb-now { font-size: 15px; font-weight: 650; letter-spacing: -.011em; color: var(--lc-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 题目元信息标签（难度 + 话题）。放工具条右侧，与标题同一行。 */
+.lc-qhead-tags { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.lc-tag {
+  flex: none; font-size: 11px; line-height: 1.5; padding: 1px 7px; border-radius: 4px;
+  border: 1px solid var(--lc-border2); background: var(--lc-raised); color: var(--lc-muted2);
+}
+.lc-tag-easy { border-color: rgba(47,158,68,.4); color: var(--lc-ok); background: rgba(47,158,68,.08); }
+.lc-tag-medium { border-color: rgba(179,116,0,.4); color: #a36a00; background: rgba(255,161,22,.1); }
+.lc-tag-hard { border-color: rgba(217,63,63,.4); color: var(--lc-bad); background: rgba(217,63,63,.08); }
+.dark .lc-tag-medium, .dark.lc-page .lc-tag-medium { border-color: rgba(224,160,48,.4); color: #e0a030; }
+/* 分组做成「一个容器里一串行」，而不是每行一条下划线：下划线一路画到
+   最后一个元素下面，收尾处会多出一条悬空的线。 */
+.lc-group { margin: 0 0 18px; }
+.lc-qlist {
+  display: flex; flex-direction: column;
+  border: 1px solid var(--lc-border2); border-radius: 10px; overflow: hidden;
+  background: var(--lc-surface);
+}
+.lc-qrow {
+  display: flex; align-items: center; gap: 10px; text-align: left; font: inherit;
+  padding: 9px 12px; border: 0; border-bottom: 1px solid var(--lc-border2);
+  background: transparent; color: var(--lc-text); cursor: pointer;
+  transition: background-color .13s ease;
+}
+.lc-qrow:last-child { border-bottom: 0; }
+.lc-qrow:hover { background: var(--lc-raised); }
+.lc-qrow:focus-visible { outline: 2px solid var(--lc-accent); outline-offset: -2px; }
+.lc-qtitle { flex: 1; min-width: 0; font-size: 13px; }
+/* 状态徽标：方形小标签，圆角只留 4px。之前做成胶囊，和分段控件的圆角
+   在同一屏里打架。已做的用绿色描边而不是绿底，扫读时不会比标题更抢眼。 */
+.lc-badge {
+  flex: none; font-size: 10.5px; line-height: 1.5; padding: 1px 6px;
+  border-radius: 4px; border: 1px solid var(--lc-control); color: var(--lc-muted2);
+  background: transparent;
+}
+.lc-badge-done { border-color: rgba(47,158,68,.45); color: var(--lc-ok); background: rgba(47,158,68,.08); }
+.lc-badge-todo { border-color: var(--lc-control); color: var(--lc-muted2); }
+/* 难度：用一个等宽字宽的色点 + 单字，比三色文字更克制，也不会和后面的标题抢色 */
+.lc-diff {
+  flex: none; width: 1.4em; text-align: center; font-size: 11px; font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.lc-diff-easy { color: var(--lc-ok); }
+.lc-diff-medium { color: #b37400; }
+.dark .lc-diff-medium, .dark.lc-page .lc-diff-medium { color: #e0a030; }
+.lc-diff-hard { color: var(--lc-bad); }
+/* ---- 题面与代码 ---- */
+.lc-section { margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--lc-border2); }
+/* 紧接题面的第一个区块（代码区）不要分隔线：正文和代码之间已经有留白，
+   再加一条线会把「题面」切成孤立的一块。 */
+.lc-section-first { margin-top: 18px; padding-top: 0; border-top: 0; }
+.lc-section-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+.lc-section-head .lc-h3 { margin: 0; font-size: 13px; font-weight: 600; letter-spacing: 0; color: var(--lc-text); }
+.lc-section-head .lc-dd-trigger { height: 30px; font-size: 12px; padding: 0 10px; border-radius: 7px; }
+.lc-code {
+  margin: 0; padding: 13px 14px; border-radius: 10px;
+  border: 1px solid var(--lc-border2); background: var(--lc-raised);
+  overflow: auto; white-space: pre-wrap; word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 12px; line-height: 1.6;
+}
+/* 代码编辑器：等宽 + 行高 1.65（12px 下 20px 行高，密集但能读）。
+   焦点态用品牌色描边而不是硬编码 #ffa116，深色主题下同一句就能用。 */
+.lc-code-editor {
+  display: block; width: 100%; box-sizing: border-box; min-height: 200px; resize: vertical;
+  margin: 0; padding: 13px 14px; border-radius: 10px;
+  border: 1px solid var(--lc-control); background: var(--lc-raised);
+  color: var(--lc-text);
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 12.5px; line-height: 1.65; tab-size: 4;
+  transition: border-color .16s ease, box-shadow .16s ease;
+}
+.lc-code-editor:hover { border-color: var(--lc-muted2); }
+.lc-code-editor:focus { outline: 2px solid var(--lc-accent); outline-offset: 1px; border-color: var(--lc-accent); }
+/* AI 解题区：左标题右按钮，两行说明压在标题下。
+   之前只有一个孤零零的按钮，读不出这一区是干什么的。 */
+.lc-solve-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.lc-solve-title { flex: 1 1 320px; min-width: 0; }
+.lc-solve-title .lc-h3 { margin-bottom: 4px; font-size: 13px; font-weight: 600; letter-spacing: 0; color: var(--lc-text); }
+.lc-solve-desc { margin: 0; font-size: 12px; line-height: 1.6; color: var(--lc-muted2); max-width: 52em; }
+.lc-solve-actions { flex: none; display: flex; gap: 8px; align-items: center; }
+/* 判题结果：按状态换左侧竖线颜色，和错误横幅用同一套表达方式 */
+.lc-judge {
+  margin-top: 14px; padding: 13px 15px; border-radius: 10px;
+  border: 1px solid var(--lc-border2); border-left-width: 3px;
+  background: var(--lc-surface);
+}
+.lc-judge.is-ok { border-left-color: var(--lc-ok); }
+.lc-judge.is-bad { border-left-color: var(--lc-bad); }
 .lc-judge-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
-.lc-judge-state { font-size: 14px; font-weight: 600; }
-.lc-judge-state.is-ok { color: #2f9e44; }
-.lc-judge-state.is-bad { color: #e03131; }
-.lc-judge-count { font-size: 12px; opacity: .75; }
-.lc-judge-meta { margin: 6px 0 0; font-size: 12px; opacity: .8; }
-.lc-judge-sub { margin: 12px 0 6px; font-size: 12px; font-weight: 600; opacity: .85; }
+.lc-judge-state { font-size: 15px; font-weight: 650; letter-spacing: -.01em; }
+.lc-judge-state.is-ok { color: var(--lc-ok); }
+.lc-judge-state.is-bad { color: var(--lc-bad); }
+.lc-judge-count { font-size: 12px; color: var(--lc-muted2); font-variant-numeric: tabular-nums; }
+.lc-judge-meta { margin: 7px 0 0; font-size: 12px; color: var(--lc-muted2); font-variant-numeric: tabular-nums; }
+.lc-judge-sub { margin: 14px 0 7px; font-size: 11px; font-weight: 600; letter-spacing: .03em; color: var(--lc-muted2); }
 .lc-md { margin: 8px 0 12px; }
 /* 题目正文的 Markdown 排版来自共用层。此前只写了 h1~h3，h4~h6、表格、
  * 引用块、分隔线都没有规则——同一份 renderMarkdown 在三个插件里长得不一样。 */
@@ -5551,7 +5763,7 @@ ${markdownCss("lc", {
   accent: "var(--lc-accent)",
   fontSize: "13px",
 })}
-.lc-gate { max-width: 420px; padding: 24px 8px; }
+.lc-gate { max-width: 440px; margin: 28px auto 0; padding: 26px 26px 22px; border: 1px solid var(--lc-border2); border-radius: 14px; background: var(--lc-surface); box-shadow: var(--lc-shadow); }
 /* 下拉：触发器和菜单都用设置区自己的 token。
    之前菜单用 var(--color-background-primary-default, #232326)，兜底值是深色，
    浅色主题下菜单是一块黑底，字也几乎看不见。 */

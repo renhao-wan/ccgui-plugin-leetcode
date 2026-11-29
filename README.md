@@ -23,10 +23,17 @@
 ```bash
 npm install
 npm run check        # build + 单测 + 冒烟 + validate
+npm run preview      # 把中心面板三个视图渲染成 .preview/preview.png（不连网）
 npm run live:check   # 打真实接口（需已登录；不进 CI）
 ```
 
 `main.js` 是构建产物，需提交进仓库。改 `src/` 或 `scripts/login.mjs` / `mini-ws.mjs` 后请重新 `npm run build`。
+
+**`preview` 为什么要有**：宿主要装完才能看界面，而视觉问题（字号、配色、间距、
+深色主题下的底色）单测和冒烟都查不出来。它用 `main.js` 里的真实组件 + 真实 CSS，
+配上真实形状的假数据（走 `ctx.bridge.invoke` 的 mock，不连网），一次渲染出
+计划列表 / 计划详情 / 题目详情 / 登录门，外加浅色与深色两套。改样式前先看它，
+比反复安装卸载快得多。
 
 **`live:check` 为什么必须有**：单测只能校验「我们写了什么」，校验不了「服务端认不认」。
 GraphQL 的字段名变更在本地永远测不出来——2026-11-29 用户报的
