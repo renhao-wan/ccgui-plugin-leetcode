@@ -22,10 +22,21 @@
 
 ```bash
 npm install
-npm run check   # build + 单测 + 冒烟 + validate
+npm run check        # build + 单测 + 冒烟 + validate
+npm run live:check   # 打真实接口（需已登录；不进 CI）
 ```
 
 `main.js` 是构建产物，需提交进仓库。改 `src/` 或 `scripts/login.mjs` / `mini-ws.mjs` 后请重新 `npm run build`。
+
+**`live:check` 为什么必须有**：单测只能校验「我们写了什么」，校验不了「服务端认不认」。
+GraphQL 的字段名变更在本地永远测不出来——2026-11-29 用户报的
+`Cannot query field "nameTranslated" on type "TopicTagNode"` 就是这样漏过去的，
+而那条错误会让整个计划拉取返回 HTTP 400。它用插件已保存的登录态把四条查询与
+判题链路各打一遍，接口一变就能立刻定位到是哪个查询、哪个字段。
+
+顺带一个容易写错的点：`topicTags` 的中文字段名**按节点类型相反**——题目详情是
+`TopicTagNode` 用 `translatedName`，计划详情是 `CommonTagNode` 用 `nameTranslated`，
+写反哪一边都直接 400。`test/graphql.test.mjs` 有一条测试钉住这个契约。
 
 ## 权限
 

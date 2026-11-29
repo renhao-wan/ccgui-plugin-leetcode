@@ -28,6 +28,11 @@ export const Q_MY_PLANS = `query GetMyStudyPlan($progressType: PlanUserProgressT
 // 裸写字段会 400「Field "award" of type "MedalNode" must have a sub selection」。
 // 注意注释只能写在这里，不能写进模板字符串——GraphQL 的注释符是 `#` 不是 `//`，
 // 写进去会被当成语法字符，服务器回「Syntax Error GraphQL Unexpected character」。
+//
+// topicTags 的中文字段名**按节点类型不同**，两者正好相反（真实接口验证）：
+//   plan.questions[].topicTags → CommonTagNode，字段 nameTranslated
+//   question.topicTags         → TopicTagNode，字段 translatedName
+// 写反直接 400「Cannot query field ...」，整个查询挂掉。
 export const Q_PLAN_DETAIL = `query($planSlug: String!) {
   studyPlanV2Detail(planSlug: $planSlug) {
     slug name highlight description premiumOnly
@@ -51,7 +56,7 @@ export const Q_QUESTION = `query getQuestionDetail($titleSlug: String!) {
     sampleTestCase exampleTestcases
     metaData
     enableRunCode stats likes dislikes
-    topicTags { name nameTranslated slug }
+    topicTags { name translatedName slug }
   }
 }`;
 

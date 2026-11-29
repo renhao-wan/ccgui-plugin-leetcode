@@ -85,3 +85,21 @@ test("GraphQL 查询引用的字段都带子选择（不能裸写对象字段）
     assert.doesNotMatch(Q_PLAN_DETAIL + Q_MY_PLANS + Q_QUESTION, re, f + " 是对象字段，必须带子选择");
   }
 });
+
+test("topicTags 的中文字段名按节点类型分开 —— 两种节点字段名正好相反", () => {
+  // 线上真实报错：
+  //   Cannot query field "nameTranslated" on type "TopicTagNode".
+  // 根因是两个 topicTags 不是同一个类型，中文字段名也不一样：
+  //   question.topicTags          → TopicTagNode，字段是 translatedName
+  //   plan.questions[].topicTags  → CommonTagNode，字段是 nameTranslated
+  // 写反哪一个都直接 400，整个查询挂掉。用真实接口逐条验证过（2026-11-29）。
+  assert.match(Q_QUESTION, /topicTags\s*\{[^}]*\btranslatedName\b/,
+    "题目详情的 topicTags 是 TopicTagNode，必须用 translatedName");
+  assert.doesNotMatch(Q_QUESTION, /\bnameTranslated\b/,
+    "TopicTagNode 上没有 nameTranslated，写了就 400");
+
+  assert.match(Q_PLAN_DETAIL, /topicTags\s*\{[^}]*\bnameTranslated\b/,
+    "计划详情的 topicTags 是 CommonTagNode，必须用 nameTranslated");
+  assert.doesNotMatch(Q_PLAN_DETAIL, /\btranslatedName\b/,
+    "CommonTagNode 上没有 translatedName，写了就 400");
+});
