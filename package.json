@@ -22,6 +22,6 @@
     "node": ">=18"
   },
   "dependencies": {
-    "ccgui-plugin-shared": "github:renhao-wan/ccgui-plugin-shared#v0.2.2"
+    "ccgui-plugin-shared": "github:renhao-wan/ccgui-plugin-shared#v0.3.0"
   }
 }
