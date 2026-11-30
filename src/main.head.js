@@ -2121,8 +2121,6 @@ function compPosStyle(pos, count) {
 
 /** 候选来源的中文短标签，显示在每一行最左边。 */
 function compKindLabel(kind) {
-  if (kind === "snippet") return "片段";
-  if (kind === "method") return "方法";
   if (kind === "function") return "内置";
   if (kind === "keyword") return "关键字";
   if (kind === "literal") return "常量";
@@ -2465,7 +2463,6 @@ function CodeEditor(props) {
                 },
                 h("span", { className: "lc-comp-kind lc-comp-kind-" + item.kind }, compKindLabel(item.kind)),
                 h("span", { className: "lc-comp-label" }, item.label),
-                item.detail ? h("span", { className: "lc-comp-detail" }, item.detail) : null,
               ),
             ),
           )
@@ -3438,13 +3435,7 @@ ${feedbackCss("lc", {
   background: var(--lc-raised);
 }
 .lc-comp-item.is-active .lc-comp-kind { color: var(--lc-text); }
-.lc-comp-kind-snippet { color: var(--lc-accent); }
 .lc-comp-label { flex: none; color: var(--lc-text); }
-.lc-comp-detail {
-  flex: 1 1 auto; min-width: 0; text-align: right;
-  font-size: 11px; color: var(--lc-muted2);
-  overflow: hidden; text-overflow: ellipsis;
-}
 /* ---- 左右分区（题目页）----
    整页不滚，两栏各自滚：读长题面时右边编辑器不能跟着滑走。
    滚动容器下移到了 .lc-pane-scroll，所以 .lc-root 那层的

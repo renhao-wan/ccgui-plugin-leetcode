@@ -843,14 +843,18 @@ async function run() {
     assert.match(css, /\.lc-comp\s*\{[^}]*z-index:\s*[1-9]/, "补全弹层会被 textarea 盖住");
   }
 
-  // ---- 补全模块本身：注释抑制与片段光标 ----
+  // ---- 补全模块本身 ----
   // 这几条纯逻辑由 test/complete.test.mjs 覆盖；这里只钉住「模块被真的内联
   // 进产物」——库清单少写一项时，构建不会报错，运行时才 ReferenceError。
   {
     const main = fs.readFileSync(path.join(ROOT, "main.js"), "utf8");
     assert.match(main, /function insideCommentOrString\(/, "insideCommentOrString 没被内联进产物");
-    assert.match(main, /function snippetPreview\(/, "snippetPreview 没被内联进产物");
-    assert.match(main, /\$0/, "片段的光标标记 $0 丢了：for 循环的光标会落到 } 后面");
+    assert.match(main, /function completions\(/, "completions 没被内联进产物");
+    assert.match(main, /function applyCompletion\(/, "applyCompletion 没被内联进产物");
+    // 方法名表和片段表已经删掉：候选只来自文中标识符与语言词表。
+    // 留一条反向断言，免得哪天又被谁加回来——这两类没有类型推断撑着就是噪声。
+    assert.ok(!/const METHODS = /.test(main), "METHODS 不该再进产物");
+    assert.ok(!/const SNIPPETS = /.test(main), "SNIPPETS 不该再进产物");
     const libs = (await import("../plugin.libs.mjs")).default;
     assert.ok(libs.includes("complete"), "plugin.libs.mjs 少了 complete");
     // 依赖顺序：complete 用到 highlight 的 langConfig/tokenize，必须排在它后面
