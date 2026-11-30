@@ -2107,7 +2107,9 @@ const COMP_W = 248;
 function compPosStyle(pos, count) {
   const ITEM_H = 26;
   const CHROME = 10; // 上下 padding + 边框
-  if (!pos) return { left: 8, top: 8 };
+  // 还没量到光标坐标：先占位但不显示。若这里返回一个兜底坐标，弹层会在
+  // 左上角闪一帧再跳到光标处——用户看到的就是「弹两下」。
+  if (!pos) return { left: 0, top: 0, visibility: "hidden" };
   const est = (count || 5) * ITEM_H + CHROME;
   const room = pos.podH || 0;
   const below = pos.y + pos.h + 2;
@@ -2253,19 +2255,34 @@ function CodeEditor(props) {
       const same = prev && prev.caret === caret && prev.items.length === items.length &&
         prev.items.every((x, i) => x.label === items[i].label && x.kind === items[i].kind);
       const index = same ? prev.index : 0;
-      return { items, index, caret, pos: same ? prev.pos : null };
+      // pos 原样带过去：它里面存着「量这个坐标时的 caret」，渲染时对不上就
+      // 先藏起来。直接清成 null 也行，但那样每敲一个字符都要等 layout
+      // effect 才显示，弹层会闪一下。
+      return { items, index, caret, pos: prev ? prev.pos : null };
     });
   };
 
-  // 渲染结束后量光标坐标：这一帧的 pre 已经是新文字，偏移才对得上。
-  // 只补一次——量到 pos 后就没有 null 了，不会再进这个分支。
-  R.useEffect(() => {
-    if (!comp || comp.pos) return;
+  // 每次渲染后按当前光标重测位置。**必须 useLayoutEffect**：它在浏览器绘制
+  // 前同步跑完，弹层第一次出现就已经在光标旁。三个细节：
+  //   1. 量出的 pos 里带上 caret，渲染时 caret 对不上就先 visibility:hidden。
+  //      上一帧的坐标是上一帧文字的，拿来画这一帧会「先在旧位置闪一下再跳」。
+  //   2. 位置没变就不 setState，免得每帧多一次渲染。
+  //   3. 不只在首次量：打字时光标在动，旧坐标立刻过期。
+  const useIsoLayout = R.useLayoutEffect || R.useEffect;
+  useIsoLayout(() => {
+    if (!comp) return;
     const pre = ref.current;
     if (!pre) return;
     const pt = caretPointInPre(pre, comp.caret);
     if (!pt) return;
-    setComp((prev) => (prev && !prev.pos ? Object.assign({}, prev, { pos: pt }) : prev));
+    setComp((prev) => {
+      if (!prev || prev.caret !== comp.caret) return prev;
+      const p = prev.pos;
+      // 坐标没变就不返回新对象。这一条是防死循环的关键：layout effect 里
+      // setState 会再触发一次渲染，如果每次都换新对象就会无限循环（React #185）。
+      if (p && p.caret === comp.caret && p.x === pt.x && p.y === pt.y && p.h === pt.h) return prev;
+      return Object.assign({}, prev, { pos: Object.assign({ caret: comp.caret }, pt) });
+    });
   }, [value, comp]);
 
   /** 接受第 i 条候选。 */
@@ -2442,10 +2459,17 @@ function CodeEditor(props) {
       // 补全弹层：绝对定位在 .lc-code-body 里，坐标由 caretPointInPre 量出。
       // 用 mousedown 而不是 click，且 preventDefault：否则点下去的瞬间
       // textarea 先 blur、弹层被关掉，click 就永远收不到了。
+      // pos 的 caret 得和当前 comp 对得上才显示：对不上说明它是上一帧的量测，
+      // 画出来就是「先在旧位置闪一下、再跳到光标处」。这一帧由 layout effect
+      // 在绘制前补量，所以用户看不到任何中间态。
       comp && comp.items.length
         ? h(
             "div",
-            { className: "lc-comp", style: compPosStyle(comp.pos, comp.items.length), role: "listbox" },
+            {
+              className: "lc-comp",
+              style: compPosStyle(comp.pos && comp.pos.caret === comp.caret ? comp.pos : null, comp.items.length),
+              role: "listbox",
+            },
             comp.items.map((item, i) =>
               h(
                 "div",

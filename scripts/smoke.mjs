@@ -831,6 +831,12 @@ async function run() {
     assert.match(body, /onMouseDown:/, "候选项没用 mousedown：点选会被 blur 抢先关掉弹层");
     // 弹层位置要在渲染后量，事件里量拿到的是上一帧的 pre
     assert.match(body, /caretPointInPre/, "没有把光标坐标换算成弹层位置");
+    // 定位必须走 useLayoutEffect：用 useEffect 会先画一帧旧坐标/隐藏态，
+    // 用户看到的就是弹层「弹两下」。这是实测到过的 bug，钉死。
+    assert.match(body, /R\.useLayoutEffect \|\| R\.useEffect/, "量光标必须用 useLayoutEffect：useEffect 会先画一帧旧位置");
+    // 量出的 pos 要带上量测时的 caret，渲染时对不上就先藏起来。
+    // 少了这个戳，候选变化时会拿上一帧的坐标画这一帧的文字。
+    assert.match(body, /pos\.caret === comp\.caret/, "弹层没校验 pos 是否属于当前光标：会先在旧位置闪一下");
     // 键盘接受必须用当前高亮项，不能写死第一条：上下键选完却被忽略，
     // 用户会以为方向键坏了。这条静态检查抓的就是这种「接线错」的 bug。
     assert.match(body, /acceptCompletion\(cur\.index\)/, "Tab/Enter 应接受 cur.index，写死索引会忽略方向键");
