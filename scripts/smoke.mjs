@@ -687,11 +687,249 @@ async function run() {
     );
 
     // 三个视图都必须走 PageFrame，漏一个那页就又不能滚。
-    // PageFrame 自己内部那一处是唯一允许出现的 lc-page。
+    // PageFrame / SplitFrame 内部各一处 lc-page，是唯一允许出现的两处。
     const head = fs.readFileSync(path.join(ROOT, "src", "main.head.js"), "utf8");
-    const pageUses = (head.match(/className:\s*"lc-page"/g) || []).length;
-    assert.equal(pageUses, 1, "不要直接写 className: 'lc-page'，用 PageFrame 包一层滚动骨架");
+    const pageUses = (head.match(/className:\s*"lc-page/g) || []).length;
+    assert.equal(pageUses, 2, "不要直接写 className: 'lc-page'，用 PageFrame / SplitFrame 包滚动骨架");
     dispose();
+  }
+
+  // ---- 下拉菜单宽度不能绑死在触发器上 ----
+  // 用户报「下拉很多都看不见每一项的全部文字」。根因是 left: 0 + right: 0，
+  // 绝对定位后宽度等于 .lc-dd 宽度，而 label 是 nowrap + ellipsis。
+  // 收起态永远看不出这个问题，只有展开才暴露——所以下面这几条必须钉住。
+  {
+    const { ctx, dispose } = await boot({ signedIn: true });
+    const code = (ctx.__css || "").replace(/\/\*[\s\S]*?\*\//g, "");
+    const menuRule = /\.lc-dd-menu\s*\{([^}]*)\}/.exec(code);
+    assert.ok(menuRule, "缺少 .lc-dd-menu 规则");
+    assert.ok(
+      !/\bright\s*:\s*0\b/.test(menuRule[1]),
+      ".lc-dd-menu 不能写 right: 0（宽度会被绑死到触发器上，长选项被截断）",
+    );
+    assert.match(
+      menuRule[1],
+      /display:\s*inline-flex/,
+      ".lc-dd-menu 要 inline-flex：max-content 容器里子项用百分比宽度是循环依赖，浏览器会退回触发器宽度",
+    );
+    // 子项不能取百分比宽度——同理。它该由 align-self: stretch 铺满。
+    const itemRule = /\.lc-dd-item\s*\{([^}]*)\}/.exec(code);
+    assert.ok(itemRule, "缺少 .lc-dd-item 规则");
+    assert.ok(
+      !/width:\s*100%/.test(itemRule[1]),
+      ".lc-dd-item 不能写 width: 100%（菜单宽度由它决定，百分比是循环依赖）",
+    );
+    dispose();
+  }
+
+  // ---- 代码高亮：编辑器叠层两层必须共用同一套排版 ----
+  // 原生 textarea 不能局部染色，只能「下层 pre 着色 + 上层透明 textarea」。
+  // 两层字号/行高/内边距差一点，颜色就和光标错位——而这种错位在截图里
+  // 只是「有点歪」，很容易被当成渲染噪声放过。
+  {
+    const { ctx, dispose } = await boot({ signedIn: true });
+    const code = (ctx.__css || "").replace(/\/\*[\s\S]*?\*\//g, "");
+    const skinRule = /\.lc-code-skin\s*\{([^}]*)\}/.exec(code);
+    assert.ok(skinRule, "缺少 .lc-code-skin：编辑器两层必须共用同一套排版");
+    for (const prop of ["font-size", "line-height", "padding", "letter-spacing", "tab-size"]) {
+      assert.match(skinRule[1], new RegExp(prop + "\\s*:"), ".lc-code-skin 缺 " + prop + "（两层会错行）");
+    }
+    assert.match(skinRule[1], /white-space:\s*pre/, "编码器不能软换行：上下层折行位置必须一致");
+    // 上层文字透明、光标可见。
+    const inputRule = /\.lc-code-input\s*\{([^}]*)\}/.exec(code);
+    assert.ok(inputRule, "缺少 .lc-code-input 规则");
+    assert.match(inputRule[1], /color:\s*transparent/, ".lc-code-input 的文字要透明");
+    assert.match(inputRule[1], /caret-color:/, ".lc-code-input 必须给 caret-color，否则看不见光标");
+    assert.match(inputRule[1], /-webkit-text-fill-color:\s*transparent/, "补 -webkit-text-fill-color，部分 Electron 只认这个");
+    // 七种 token 类都得有样式，漏一个那类代码就是黑字。
+    for (const t of ["keyword", "literal", "builtin", "string", "comment", "number"]) {
+      assert.match(code, new RegExp("\\.lc-hl-" + t + "\\s*\\{"), "缺少 .lc-hl-" + t + " 的样式");
+    }
+    // 高亮 token 在深色主题下要换值，否则浅色主题的深蓝/深绿在深底上糊成一片。
+    assert.match(
+      code,
+      /\.dark[^{]*\{[^}]*--lc-hl-kw/,
+      "深色主题没有重定义高亮 token（--lc-hl-*）",
+    );
+    dispose();
+  }
+
+  // ---- 题目页左右分区 ----
+  {
+    const { ctx, dispose } = await boot({ signedIn: true });
+    const code = (ctx.__css || "").replace(/\/\*[\s\S]*?\*\//g, "");
+    const body = /\.lc-split-body\s*\{([^}]*)\}/.exec(code);
+    assert.ok(body, "缺少 .lc-split-body：题目页没有左右分区");
+    assert.match(body[1], /grid-template-columns/, ".lc-split-body 要用 grid 分两栏");
+    // 两栏各自滚：滚动容器下移，整页不滚。少了这条读完题面编辑器就跟走了。
+    const paneScroll = /\.lc-pane-scroll\s*\{([^}]*)\}/.exec(code);
+    assert.ok(paneScroll, "缺少 .lc-pane-scroll：两栏不能各自滚动");
+    assert.match(paneScroll[1], /overflow-y:\s*auto/, ".lc-pane-scroll 必须 overflow-y: auto");
+    assert.match(paneScroll[1], /min-height:\s*0/, ".lc-pane-scroll 必须 min-height: 0");
+    // 窄面板要折成上下堆叠，否则每栏只剩 380px。
+    assert.match(
+      code,
+      /@media\s*\(max-width:\s*820px\)\s*\{[^}]*lc-split-body/,
+      "缺窄屏折叠规则：800px 以下两栏会挤得读不动",
+    );
+
+    // ---- 两栏折叠：互斥靠「交换」，不是禁用按钮 ----
+    // 用户要求「可以任意一栏折叠，但不能两栏同时折叠」。实现方式是单一
+    // 折叠态 + 折另一栏时自动展开当前栏。如果哪天改成两个独立布尔，
+    // 这里的两条 CSS 会同时命中，两栏都收成 44px，整页只剩两条竖条。
+    assert.match(
+      code,
+      /\.lc-split-body\.is-desc-collapsed\s*\{[^}]*grid-template-columns/,
+      "缺 .is-desc-collapsed 的列宽规则：折起来的题面栏没被收窄",
+    );
+    assert.match(
+      code,
+      /\.lc-split-body\.is-code-collapsed\s*\{[^}]*grid-template-columns/,
+      "缺 .is-code-collapsed 的列宽规则：折起来的代码栏没被收窄",
+    );
+    // 收起的栏正文必须真的不显示。只收窄宽度会留下一条被裁掉一半的文字。
+    assert.match(
+      code,
+      /\.lc-pane\.is-collapsed\s+\.lc-pane-scroll\s*\{[^}]*display:\s*none/,
+      "折叠态必须隐藏 .lc-pane-scroll，否则收窄后还留着被裁半的文字",
+    );
+    // 竖排：44px 窄条里横排标题会被截断成「题目…」。
+    assert.match(
+      code,
+      /\.lc-pane\.is-collapsed\s+\.lc-pane-toggle\s*\{[^}]*writing-mode:\s*vertical-rl/,
+      "折叠后的栏头要竖排，否则 44px 宽放不下标题",
+    );
+
+    // ---- 栏头定高：两栏标题必须落在同一条水平线上 ----
+    // 用户报「代码和题目描述顶部导航栏的高度不一样，看起来违和」。
+    // 根因是栏头靠内边距撑高：左栏只有一个 12px 标题（约 36px），
+    // 右栏多一个 36px 的下拉（约 58px），差 22px。
+    // 改法是栏头写死 height，下拉在同一栏头里压到 28px。
+    // 如果哪天把 height 换回 padding，左右两栏立刻又歪开。
+    {
+      const head = /\.lc-pane-head\s*\{([^}]*)\}/.exec(code);
+      assert.ok(head, "缺少 .lc-pane-head：题目页没有栏头");
+      assert.match(head[1], /height:\s*48px/, ".lc-pane-head 必须定高，否则两栏标题高度不齐");
+      // 定高时必须配 box-sizing，否则 padding 会叠加到 height 上。
+      assert.match(head[1], /box-sizing:\s*border-box/, ".lc-pane-head 定高必须配 box-sizing: border-box");
+      assert.ok(
+        !/padding:\s*12px\s+22px\s+10px/.test(head[1]),
+        ".lc-pane-head 不能再用上下 padding 撑高：那正是两栏高度不一致的原因",
+      );
+      assert.match(
+        code,
+        /\.lc-pane-head\s+\.lc-dd-trigger\s*\{[^}]*height:\s*28px/,
+        "栏头里的语言下拉要压到 28px，否则会把 48px 的栏头撑开",
+      );
+    }
+
+    // ---- 单栏折叠后要自适应铺满 ----
+    // 用户报「只剩代码或题目页时应该屏幕自适应」。两个具体的坑：
+    //   1. .lc-page 是 flex 子项，margin:0 auto 会让 auto 外边距压过
+    //      align-items:stretch，宽度退化成 shrink-to-fit——折叠掉一栏后
+    //      整页塌成 471px 的窄条。必须显式 width:100%。
+    //   2. 编辑器原来写死 height:400px，折叠后独占整屏仍只有 400px 高。
+    {
+      const page = /\.lc-page\s*\{([^}]*)\}/.exec(code);
+      assert.ok(page, "缺少 .lc-page");
+      assert.match(
+        page[1],
+        /width:\s*100%/,
+        ".lc-page 必须 width:100%：flex 子项的 auto 外边距会压过 stretch，折叠后会塌成窄条",
+      );
+      assert.match(
+        code,
+        /\.lc-pane-code\s+\.lc-code-wrap\s*\{[^}]*flex:\s*1 1 auto/,
+        "代码栏编辑器要吃满剩余高度（flex: 1 1 auto）",
+      );
+      const input = /\.lc-code-input\s*\{([^}]*)\}/.exec(code);
+      assert.ok(input, "缺少 .lc-code-input");
+      assert.match(input[1], /height:\s*100%/, ".lc-code-input 高度跟着容器走");
+      assert.ok(
+        !/height:\s*400px/.test(input[1]),
+        ".lc-code-input 不能写死 400px：折叠后独占整屏还是只有 400px 高",
+      );
+      // 只剩题面一栏时放宽行宽，46em 在满屏宽度下窄得像一条竖带。
+      // 限宽写在 .lc-desc-inner 这层共同父容器上，题面 / 错误横幅 / AI 解题区
+      // 一起受约束。分开写在 .lc-md-desc 和 .lc-solve 上会各算各的：
+      // 实测 .lc-md-desc 的 margin:0 auto 被后面同特异性的
+      // .lc-md { margin: 8px 0 12px } 覆盖，题面左贴边而 AI 解题区居中，
+      // 错开 19px（用户报「只有题目描述展开时 AI 解题没有自适应」）。
+      assert.match(
+        code,
+        /\.lc-desc-inner\s*\{[^}]*max-width:\s*46em/,
+        "题面栏限宽必须落在 .lc-desc-inner 上：分开写给 .lc-md-desc 会被 .lc-md 覆盖",
+      );
+      assert.match(
+        code,
+        /\.lc-desc-inner\s*\{[^}]*margin:\s*0 auto/,
+        ".lc-desc-inner 要居中，否则满宽时内容全挤左边",
+      );
+      assert.match(
+        code,
+        /\.lc-split-body\.is-code-collapsed\s+\.lc-desc-inner\s*\{[^}]*max-width:\s*58em/,
+        "只剩题面一栏时要放宽正文行宽",
+      );
+      // 限宽不能再单独挂在 .lc-solve 上：那正是两块对不齐的来源。
+      assert.ok(
+        !/\.lc-solve\s*\{[^}]*max-width/.test(code),
+        ".lc-solve 不该单独限宽：它和题面各算各的，必然对不齐；统一交给 .lc-desc-inner",
+      );
+    }
+    {
+      const head = fs.readFileSync(path.join(ROOT, "src", "main.head.js"), "utf8");
+      // 两条折叠规则都在 CSS 里，关键在于同一时刻只有一个类名会被加上。
+      // 组件里只允许出现互斥的 set：折 A 时把 B 置 false。
+      assert.match(
+        head,
+        /if\s*\(next\s*&&\s*snap\[other\]\)\s*\{\s*set\(\{\s*\[key\]:\s*true,\s*\[other\]:\s*false\s*\}\)/,
+        "两栏折叠必须互斥：折这一栏时要显式把另一栏置 false",
+      );
+      // 换题复位：不复位的话上一题折了代码栏，下一题一进来就是半个页面。
+      assert.match(
+        head,
+        /function loadQuestion[\s\S]{0,1400}?descCollapsed:\s*false,\s*codeCollapsed:\s*false/,
+        "换题时必须把两栏折叠态复位",
+      );
+      // 官网原题链接：题解/测试用例只在官网有，插件里必须给出入口。
+      assert.match(
+        head,
+        /href:\s*officialUrl,\s*target:\s*"_blank",\s*rel:\s*"noreferrer noopener"/,
+        "题目页缺官网原题链接（要 <a target=_blank rel=noreferrer noopener>）",
+      );
+      assert.match(
+        head,
+        /officialUrl\s*=\s*"https:\/\/leetcode\.cn\/problems\/"/,
+        "官网链接要指向 leetcode.cn 的题面地址",
+      );
+    }
+    dispose();
+  }
+
+  // ---- 设置页的滚动**归宿主**，根节点不能套滚动骨架 ----
+  // 用户报「设置页只有在旁边滑动时才能滑动」。根因是把中心面板那套
+  // .lc-root{height:100%} + .lc-scroll{overflow-y:auto} 也套到了设置页上：
+  // 宿主不限制设置面板高度，.lc-root 的 height:100% 退化成内容高度，
+  // .lc-scroll 于是永远滚不动；但它仍是 overflow:auto，照样吞掉正文区的
+  // 滚轮事件，只有两侧宿主自己的滚动区能滚。
+  // 参照实现：.gt-settings / .wl-settings / cli 的 SettingsPanel 都是裸容器。
+  {
+    const head = fs.readFileSync(path.join(ROOT, "src", "main.head.js"), "utf8");
+    const start = head.indexOf("function SettingsSection");
+    assert.ok(start > 0, "找不到 SettingsSection");
+    // 函数体到下一个顶层 function 为止
+    const rest = head.slice(start);
+    const end = rest.indexOf("\nfunction ", 1);
+    const body = end > 0 ? rest.slice(0, end) : rest;
+    assert.ok(
+      !/className:\s*"lc-root"/.test(body),
+      "设置页不能套 .lc-root 滚动骨架：宿主不限高，height:100% 会让内层 overflow 吞掉滚轮、却永远滚不动",
+    );
+    assert.ok(
+      !/className:\s*"lc-scroll"/.test(body),
+      "设置页不能套 .lc-scroll：设置面板的滚动归宿主",
+    );
+    assert.match(body, /className:\s*"lc-settings"/, "设置页根节点应该是 .lc-settings");
   }
 
   process.stdout.write("smoke ok\n");

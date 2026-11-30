@@ -50,6 +50,9 @@ function render(node) {
   if (props.disabled) attrs.push("disabled");
   if (props.role) attrs.push(`role="${esc(props.role)}"`);
   if (props["aria-label"]) attrs.push(`aria-label="${esc(props["aria-label"])}"`);
+  // aria-expanded 不是装饰：折叠栏的三角朝向、竖排标题都靠 [aria-expanded="false"]
+  // 选择器切换。不透传的话预览里的折叠态就成了「宽度变了但三角没翻」的假象。
+  if (props["aria-expanded"] != null) attrs.push(`aria-expanded="${esc(props["aria-expanded"])}"`);
   if (props["aria-pressed"] != null) attrs.push(`aria-pressed="${esc(props["aria-pressed"])}"`);
   return `<${type}${attrs.length ? " " + attrs.join(" ") : ""}>${kids}</${type}>`;
 }
@@ -184,6 +187,26 @@ async function boot(ctx, tag) {
 
 const Component = await boot(makeCtx());
 
+// 设置页是另一个注册点（registerSettingsSection），宿主把它渲染在独立面板里，
+// 高度同样是固定的。单独渲染一份——用户报的「只有在旁边才能滑动」只在
+// 这个页面出现，中心面板那边是好的。
+async function renderSettings() {
+  const mod = await import(MODULE_URL + "?settings");
+  await (mod.default || mod.activate)(makeCtx());
+  await sleep(1500);
+  const Comp = registered.settings && registered.settings.component;
+  if (!Comp) return "";
+  pendingEffects.splice(0);
+  expand(fakeReact.createElement(Comp, {}));
+  for (const fn of pendingEffects.splice(0)) fn();
+  await sleep(400);
+  pendingEffects.splice(0);
+  expand(fakeReact.createElement(Comp, {}));
+  for (const fn of pendingEffects.splice(0)) fn();
+  await sleep(150);
+  return render(expand(fakeReact.createElement(Comp, {})));
+}
+
 function expand(node) {
   if (Array.isArray(node)) return node.map(expand);
   if (!node || typeof node !== "object") return node;
@@ -248,6 +271,33 @@ htmlParts.push({ name: "计划列表", html: tree });
   }
 }
 
+// 两栏折叠：折叠态存在 store 里，所以点真实按钮就能改，不必伪造快照。
+// 顺序：点代码栏 → 代码收起；再点题面栏 → 应**交换**（题面收起、代码展开），
+// 而不是两栏都收起。这两帧一起看才能确认互斥真的生效。
+{
+  const toggles = () =>
+    findAll(
+      expand(fakeReact.createElement(Component, {})),
+      (n) => n.props && String(n.props.className || "").includes("lc-pane-toggle"),
+    );
+  const t = toggles();
+  if (t.length === 2 && t[1].props.onClick) {
+    t[1].props.onClick();
+    tree = await renderOnce();
+    htmlParts.push({ name: "题目详情 · 折叠代码栏（题面吃满）", html: tree });
+    const t2 = toggles();
+    if (t2[0] && t2[0].props.onClick) {
+      t2[0].props.onClick();
+      tree = await renderOnce();
+      htmlParts.push({ name: "题目详情 · 再折题面（应交换：代码展开、题面收起）", html: tree });
+      // 复位，后面的帧不受影响
+      const t3 = toggles();
+      if (t3[0] && t3[0].props.onClick) t3[0].props.onClick();
+      tree = await renderOnce();
+    }
+  }
+}
+
 // 登录门：另起一个模块实例，storage 里没有 auth。
 let gateHtml = "";
 {
@@ -260,6 +310,9 @@ let gateHtml = "";
   await sleep(300);
   gateHtml = render(expand(fakeReact.createElement(GateComponent, {})));
 }
+
+// 设置页：宿主渲染在独立面板里（registerSettingsSection），单独起一个实例。
+const settingsHtml = await renderSettings();
 
 const page = `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
@@ -289,17 +342,62 @@ ${htmlParts.map((v) => `<div class="frame"><div class="frame-label">${esc(v.name
 <div class="frame"><div class="frame-label">登录门</div><div class="frame-body">${gateHtml}</div></div>
 <div class="frame"><div class="frame-label">计划详情 · 矮面板（验滚动：应能看到部分内容被裁、可滚动）</div><div class="frame-body" data-h="short">${htmlParts[1].html}</div></div>
 <div class="frame"><div class="frame-label">题目详情 · 矮面板</div><div class="frame-body" data-h="short">${htmlParts[2].html}</div></div>
+<div class="frame"><div class="frame-label">设置页（宿主同样给固定高度，验证正文区的滚轮是否生效）</div><div class="frame-body">${settingsHtml}</div></div>
 </body></html>`;
 
 const outFile = path.join(OUT_DIR, "index.html");
-fs.writeFileSync(outFile, page, "utf8");
+
+// 下拉的展开态没法靠点击复现（真实组件把 open 存在内部 state 里，替身不会重渲染），
+// 所以单独摆一份静态样本。**专门用「比触发器长的选项」**：原来的 bug 是菜单宽度
+// 被 left:0 + right:0 绑死在触发器上，长选项被 ellipsis 截断，收起态永远看不出来。
+//
+// 注意：菜单**必须保持 position: absolute**。改成 static 会让它变成 .lc-dd 这个
+// inline-flex 的子项、被触发器宽度压窄，样本就变成假的——第一版就这么错了一次。
+const ddSample = (items) => `
+<div class="lc-dd-menu">
+  ${items
+    .map(
+      (label, i) =>
+        `<button class="lc-dd-item${i === 0 ? " is-active" : ""}" role="option"><span class="lc-dd-label">${label}</span>${
+          i === 0 ? '<span class="lc-dd-check">✓</span>' : ""
+        }</button>`,
+    )
+    .join("\n  ")}
+</div>`;
+const ddFrames = `
+<div class="frame"><div class="frame-label">下拉展开 · 长选项是否完整（左对齐）</div>
+  <div class="frame-body" style="height:auto">
+    <div style="padding:16px 22px 220px">
+      <p class="lc-note" style="margin-top:0">触发器宽 150px；选项「已做过（12）」「未做（88）」都比它长，必须完整可见。</p>
+      <div class="lc-dd is-open" style="display:inline-flex;position:relative;width:150px">
+        <button class="lc-dd-trigger"><span class="lc-dd-value">全部状态</span><span class="lc-dd-caret"></span></button>
+        ${ddSample(["全部状态", "已做过（12）", "未做（88）"])}
+      </div>
+    </div>
+  </div>
+</div>
+<div class="frame"><div class="frame-label">下拉展开 · 右端对齐（语言选择的位置，不能溢出右边界）</div>
+  <div class="frame-body" style="height:auto">
+    <div class="lc-pane-head" style="max-width:420px;padding:16px 22px 190px">
+      <h2 class="lc-pane-title" style="white-space:nowrap">代码</h2>
+      <div class="lc-dd is-open" style="display:inline-flex;position:relative">
+        <button class="lc-dd-trigger" style="width:96px"><span class="lc-dd-value">Python3</span><span class="lc-dd-caret"></span></button>
+        ${ddSample(["Python3", "C++", "JavaScript", "TypeScript"])}
+      </div>
+    </div>
+    <p class="lc-note" style="max-width:420px;padding:0 22px">菜单要向左展开，右边界不能超出这块 420px 宽的容器。</p>
+  </div>
+</div>
+`;
+
+fs.writeFileSync(outFile, page.replace("</body>", ddFrames + "</body>"), "utf8");
 console.log("wrote " + outFile);
 
 if (process.argv.includes("--shot")) {
   const png = path.join(OUT_DIR, "preview.png");
   execFileSync(CHROME, [
     "--headless=new", "--disable-gpu", "--hide-scrollbars",
-    "--window-size=960,3200",
+    "--window-size=960,4800",
     "--screenshot=" + png,
     "file:///" + outFile.replace(/\\/g, "/"),
   ], { stdio: "ignore" });

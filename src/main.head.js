@@ -80,6 +80,11 @@ const DEFAULT_STATE = {
   judgeRunning: false,
   judgeKind: "",        // "" | test | submit
   judgePhase: "",       // "" | sending | polling
+  // 题目页两栏折叠态。放在 store 而不是组件内 state：题目页在判题刷新、
+  // 语言切换时都会重渲染，组件内 state 本身能活，但切题时我们希望它复位，
+  // 复位就得有 ready 的落点——统一收在这里。
+  descCollapsed: false,
+  codeCollapsed: false,
   judgeResult: null,    // normalizeJudgeResult 的返回值
   judgeError: "",
   solving: false,
@@ -434,12 +439,20 @@ function cancelJudge() {
   set({ judgeRunning: false, judgePhase: "", judgeKind: "" });
 }
 
-/** 提交通过后刷新当前计划，让题目的「已做」状态与进度条跟上。 */
+/**
+ * 提交通过后刷新当前计划，让题目的「已做」状态与进度条跟上。
+ *
+ * 两个都不能做：
+ *   - 不能切视图。`loadPlanDetail` 默认会 `view: "plan"`，用户正看着判题结果，
+ *     一刷新就被踢回计划页——「提交成功后不需要返回界面」。
+ *   - 不能弹提示。判题结果面板本身已经写明了「通过 / 通过数」，
+ *     再叠一个 Toast 是重复告知，还会盖住结果。
+ * 刷新是纯后台动作：成功了界面自然更新，失败了也只是下次进计划页看到旧数据。
+ */
 async function refreshAfterSubmit(ctx) {
   const slug = store.snap.planSlug;
-  showToast("已通过，正在刷新进度…", "ok");
   await loadPlans(ctx);
-  if (slug) await loadPlanDetail(ctx, slug);
+  if (slug) await loadPlanDetail(ctx, slug, { keepView: true });
 }
 
 function stopLoginPoll() {
@@ -583,24 +596,42 @@ async function loadPlans(ctx) {
   }
 }
 
-async function loadPlanDetail(ctx, planSlug) {
+/**
+ * 拉计划详情。
+ *
+ * @param {boolean} [opts.keepView] 不切视图。默认会切到 `view: "plan"`——
+ *   从计划列表点进来时这是对的，但判题通过后的刷新不能切：用户正看着题面
+ *   和判题结果，一刷新被踢回计划页，等于把刚提交完的结果吞了
+ *   （用户报「提交成功后不需要返回界面」）。
+ */
+async function loadPlanDetail(ctx, planSlug, opts) {
   const slug = String(planSlug || "").trim();
   if (!slug) return;
-  set({ planLoading: true, planSlug: slug, planDetail: null, error: "", view: "plan" });
+  // 保持视图时完全不碰 planLoading / planDetail / view：
+  //   - planDetail 置空会让题目页的面包屑和题目列表消失；
+  //   - planLoading 置真会让计划页闪一下「加载中」，而用户根本不在那儿。
+  // 刷新失败也只报 error，不回滚这三个键。
+  const keepView = Boolean(opts && opts.keepView);
+  if (!keepView) set({ planLoading: true, planSlug: slug, planDetail: null, error: "", view: "plan" });
   try {
     const parsed = await gql(buildPlanDetailBody(slug));
     if (!parsed.ok) {
-      set({ planLoading: false, error: parsed.message, errorKind: parsed.kind });
+      set(Object.assign({ error: parsed.message, errorKind: parsed.kind }, keepView ? null : { planLoading: false }));
       return;
     }
     const detail = parsed.data && parsed.data.studyPlanV2Detail;
     if (!detail) {
-      set({ planLoading: false, error: "接口可能已变更：未返回计划详情", errorKind: "schema" });
+      set(
+        Object.assign(
+          { error: "接口可能已变更：未返回计划详情", errorKind: "schema" },
+          keepView ? null : { planLoading: false },
+        ),
+      );
       return;
     }
-    set({ planLoading: false, planDetail: detail });
+    set(Object.assign({ planDetail: detail }, keepView ? null : { planLoading: false }));
   } catch (error) {
-    set({ planLoading: false, error: messageOf(error), errorKind: "net" });
+    set(Object.assign({ error: messageOf(error), errorKind: "net" }, keepView ? null : { planLoading: false }));
   }
 }
 
@@ -618,6 +649,10 @@ async function loadQuestion(ctx, titleSlug) {
     solveError: "",
     solveStopped: false,
     error: "",
+    // 换题时把两栏折叠态复位：上一题折了代码栏，下一题一进来就只剩半个页面，
+    // 用户会以为加载坏了。
+    descCollapsed: false,
+    codeCollapsed: false,
   });
   try {
     const parsed = await gql(buildQuestionBody(slug));
@@ -1544,6 +1579,7 @@ function QuestionView() {
 
   const snippets = Array.isArray(q.codeSnippets) ? q.codeSnippets : [];
   const snip = snippets.find((s) => s && s.langSlug === snap.langSlug) || snippets[0];
+  const activeLang = (snip && snip.langSlug) || snap.langSlug;
   const contentMd = htmlToMarkdown(q.translatedContent || q.content || "");
   const langItems = snippets.map((s) => ({
     value: s.langSlug,
@@ -1554,12 +1590,36 @@ function QuestionView() {
   const canJudge = signedIn && editable && Boolean(snap.codeText && snap.codeText.trim()) && !snap.judgeRunning;
   const r = snap.judgeResult;
 
+  // 两栏可以各自折叠，但**不允许同时折叠**——都折了整页只剩两条标题，
+  // 既看不出这题是什么、也没法写代码。
+  //
+  // 互斥靠「交换」而不是「禁用」：另一栏折着时点这一栏的折叠按钮，
+  // 效果是把折叠挪过去（展开对方、折起自己）。如果直接禁用按钮，
+  // 用户想换栏折叠就得先展开再折，多一下；而且禁用态看起来像坏了。
+  const descCollapsed = Boolean(snap.descCollapsed);
+  const codeCollapsed = Boolean(snap.codeCollapsed);
+  const togglePane = (key, other) => {
+    const next = !snap[key];
+    if (next && snap[other]) {
+      set({ [key]: true, [other]: false });
+      return;
+    }
+    set({ [key]: next });
+  };
+  const paneToggleTitle = (collapsed, otherCollapsed, label) => {
+    if (collapsed) return "展开" + label;
+    if (otherCollapsed) return "折叠" + label + "（会同时展开另一栏）";
+    return "折叠" + label;
+  };
+  const officialUrl = "https://leetcode.cn/problems/" + (snap.questionSlug || q.titleSlug || "") + "/";
+
   return h(
-    PageFrame,
+    SplitFrame,
     null,
+    // ① 工具条：面包屑 + 难度/话题标签 + 官网链接（题目页整页不滚，两栏各滚）
     h(
       "div",
-      { className: "lc-toolbar" },
+      { className: "lc-toolbar lc-toolbar-flat" },
       h(
         "div",
         { className: "lc-crumb" },
@@ -1576,7 +1636,7 @@ function QuestionView() {
                 solveError: "",
               }),
           },
-          snap.planDetail ? (snap.planDetail.name || "计划") : "我的计划",
+          snap.planDetail ? snap.planDetail.name || "计划" : "我的计划",
         ),
         h("span", { className: "lc-crumb-sep", "aria-hidden": "true" }, "/"),
         h(
@@ -1584,7 +1644,8 @@ function QuestionView() {
           { className: "lc-crumb-now" },
           (q.questionFrontendId ? q.questionFrontendId + ". " : "") +
             (q.translatedTitle || q.title || snap.questionSlug),
-        ),      ),
+        ),
+      ),
       h(
         "div",
         { className: "lc-qhead-tags" },
@@ -1600,146 +1661,209 @@ function QuestionView() {
               h("span", { key: t.slug || t.name, className: "lc-tag" }, t.translatedName || t.name),
             )
           : null,
+        // 官网原题页：题解、官方测试用例、提交记录都在那边，插件里看不到。
+        // 用 <a> 而不是按钮 —— 与反馈区的 Issue 链接同一做法，宿主会交给系统浏览器。
+        h(
+          "a",
+          {
+            className: "lc-official",
+            href: officialUrl,
+            target: "_blank",
+            rel: "noreferrer noopener",
+            title: "在浏览器里打开力扣原题页（题解、测试用例、提交记录）",
+          },
+          "官网原题",
+          h("span", { className: "lc-official-arrow", "aria-hidden": "true" }, "↗"),
+        ),
       ),
     ),
-    h("div", { className: "lc-md" }, renderMarkdown(h, contentMd, { prefix: "lc" })),
+    // ② 左右分区：左题面（含 AI 解题），右代码。
+    // 折叠不是「宽度切到 44px」——那只是把内容藏起来，栏头还得留在原地。
+    // 这里把折掉的那栏宽度收成 0，栏头竖排成一条贴着边的窄条（写作
+    // writing-mode: vertical-rl），正文整块不渲染，另一栏自然吃满剩余宽度。
     h(
       "div",
-      { className: "lc-section lc-section-first" },
+      {
+        className:
+          "lc-split-body" +
+          (descCollapsed ? " is-desc-collapsed" : "") +
+          (codeCollapsed ? " is-code-collapsed" : ""),
+      },
       h(
-        "div",
-        { className: "lc-section-head" },
-        h("h3", { className: "lc-h3" }, "代码"),
-        langItems.length
-          ? h(Dropdown, {
-              items: langItems,
-              value: snap.langSlug,
-              onChange: (v) => selectLang(snippets, v),
-            })
-          : null,
-      ),
-      h("textarea", {
-        className: "lc-code-editor",
-        value: snap.codeText,
-        spellCheck: false,
-        rows: 14,
-        placeholder: "在这里写代码，或先点「恢复模板」",
-        "aria-label": "代码编辑器",
-        onChange: (ev) => set({ codeText: ev.target.value }),
-      }),
-      h(
-        "div",
-        { className: "lc-row" },
-        h(
-          "button",
-          {
-            type: "button",
-            className: "lc-btn",
-            onClick: () => set({ codeText: snip && snip.code ? snip.code : "" }),
-          },
-          "恢复模板",
-        ),
-        h(
-          "button",
-          {
-            type: "button",
-            className: "lc-btn",
-            onClick: () => void copyText(snap.codeText),
-          },
-          "复制代码",
-        ),
-        h(
-          "button",
-          {
-            type: "button",
-            className: "lc-btn lc-btn-primary",
-            disabled: !canJudge,
-            title: !signedIn ? "先登录力扣" : editable ? "" : "这道题不支持在线运行",
-            onClick: () => void runJudge(ctx, "test"),
-          },
-          snap.judgeRunning && snap.judgeKind === "test"
-            ? snap.judgePhase === "polling"
-              ? "判题中…"
-              : "提交中…"
-            : "运行测试用例",
-        ),
-        h(
-          "button",
-          {
-            type: "button",
-            className: "lc-btn",
-            disabled: !canJudge,
-            title: !signedIn ? "先登录力扣" : editable ? "" : "这道题不支持在线提交",
-            onClick: () => void runJudge(ctx, "submit"),
-          },
-          snap.judgeRunning && snap.judgeKind === "submit"
-            ? snap.judgePhase === "polling"
-              ? "判题中…"
-              : "提交中…"
-            : "提交",
-        ),
-        snap.judgeRunning
-          ? h(
-              "button",
-              { type: "button", className: "lc-btn", onClick: () => cancelJudge() },
-              "取消",
-            )
-          : null,
-      ),
-      snap.judgeError ? h("div", { className: "lc-error-banner" }, snap.judgeError) : null,
-      r ? judgeResultPanel(h, r) : null,
-    ),
-    snap.solveError ? h("div", { className: "lc-error-banner" }, snap.solveError) : null,
-    h(
-      "div",
-      { className: "lc-section" },
-      h(
-        "div",
-        { className: "lc-solve-head" },
+        "section",
+        {
+          className: "lc-pane lc-pane-desc" + (descCollapsed ? " is-collapsed" : ""),
+          "aria-label": "题目描述",
+        },
         h(
           "div",
-          { className: "lc-solve-title" },
-          h("h3", { className: "lc-h3" }, "AI 解题"),
-          h("p", { className: "lc-solve-desc" }, "把题面和当前语言模板交给本机 AI 生成解法。不会自动提交，要交到力扣需自己点上面的「提交」。"),
-        ),
-        h(
-          "div",
-          { className: "lc-solve-actions" },
+          { className: "lc-pane-head" },
           h(
             "button",
             {
               type: "button",
-              className: "lc-btn",
-              disabled: snap.solving,
-              onClick: () => void startSolve(ctx),
+              className: "lc-pane-toggle",
+              "aria-expanded": descCollapsed ? "false" : "true",
+              title: paneToggleTitle(descCollapsed, codeCollapsed, "题面"),
+              onClick: () => togglePane("descCollapsed", "codeCollapsed"),
             },
-            snap.solving ? "AI 解题中…" : "让 AI 解这道题",
+            h("span", { className: "lc-pane-title" }, "题目描述"),
+            h("span", { className: "lc-pane-caret", "aria-hidden": "true" }),
           ),
-          snap.solving
-            ? h(
-                "button",
-                { type: "button", className: "lc-btn", onClick: () => cancelSolve(ctx) },
-                "停止",
-              )
-            : null,
         ),
-      ),
-    ),
-    snap.solveText || snap.solving
-      ? h(
+        h(
           "div",
-          { className: "lc-section" },
-          h("h3", { className: "lc-h3" }, snap.solveStopped ? "AI 题解（已停止）" : "AI 题解"),
-          h("div", { className: "lc-md" }, renderMarkdown(h, snap.solveText || "…", { prefix: "lc" })),
+          { className: "lc-pane-scroll" },
           h(
             "div",
-            { className: "lc-row" },
+            // 限宽放在这个内层容器上，一条规则同时管住题面、错误横幅和 AI 解题区。
+            // 之前分别给 .lc-md-desc / .lc-solve 写 max-width + margin:auto，两块
+            // 各算各的：题面那条又被后面的 .lc-md 覆盖掉，只剩题面一栏时左贴边、
+            // AI 解题区居中，错开 19px。限宽只该有一处真相。
+            { className: "lc-desc-inner" },
+            h("div", { className: "lc-md lc-md-desc" }, renderMd(h, contentMd, "lc")),
+            snap.solveError ? h("div", { className: "lc-error-banner" }, snap.solveError) : null,
+          h(
+            "div",
+            { className: "lc-solve" },
+            h(
+              "div",
+              { className: "lc-solve-head" },
+              h(
+                "div",
+                { className: "lc-solve-title" },
+                h("h3", { className: "lc-h3" }, "AI 解题"),
+                h(
+                  "p",
+                  { className: "lc-solve-desc" },
+                  "把题面和当前语言模板交给本机 AI 生成解法。不会自动提交，要交到力扣需自己在右栏点「提交」。",
+                ),
+              ),
+              h(
+                "div",
+                { className: "lc-solve-actions" },
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "lc-btn",
+                    disabled: snap.solving,
+                    onClick: () => void startSolve(ctx),
+                  },
+                  snap.solving ? "AI 解题中…" : "让 AI 解这道题",
+                ),
+                snap.solving
+                  ? h(
+                      "button",
+                      { type: "button", className: "lc-btn", onClick: () => cancelSolve(ctx) },
+                      "停止",
+                    )
+                  : null,
+              ),
+            ),
+            snap.solveText || snap.solving
+              ? h(
+                  "div",
+                  { className: "lc-solve-out" },
+                  h(
+                    "h4",
+                    { className: "lc-solve-out-title" },
+                    snap.solveStopped ? "AI 题解（已停止）" : "AI 题解",
+                  ),
+                  h(
+                    "div",
+                    { className: "lc-md" },
+                    renderMd(h, snap.solveText || "…", "lc"),
+                  ),
+                  h(
+                    "div",
+                    { className: "lc-row" },
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "lc-btn",
+                        onClick: () =>
+                          void copyText(extractFirstCodeBlock(snap.solveText) || snap.solveText),
+                      },
+                      "复制代码",
+                    ),
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "lc-btn",
+                        onClick: () => void saveSolutionFile(ctx),
+                      },
+                      "写入插件目录",
+                    ),
+                  ),
+                )
+              : null,
+            ),
+          ),
+        ),
+      ),
+      h(
+        "section",
+        {
+          className: "lc-pane lc-pane-code" + (codeCollapsed ? " is-collapsed" : ""),
+          "aria-label": "代码",
+        },
+        h(
+          "div",
+          { className: "lc-pane-head" },
+          h(
+            "button",
+            {
+              type: "button",
+              className: "lc-pane-toggle",
+              "aria-expanded": codeCollapsed ? "false" : "true",
+              title: paneToggleTitle(codeCollapsed, descCollapsed, "代码"),
+              onClick: () => togglePane("codeCollapsed", "descCollapsed"),
+            },
+            h("span", { className: "lc-pane-title" }, "代码"),
+            h("span", { className: "lc-pane-caret", "aria-hidden": "true" }),
+          ),
+          langItems.length
+            ? h(Dropdown, {
+                items: langItems,
+                value: activeLang,
+                onChange: (v) => selectLang(snippets, v),
+              })
+            : null,
+        ),
+        h(
+          "div",
+          { className: "lc-pane-scroll" },
+          h(CodeEditor, {
+            value: snap.codeText || "",
+            langSlug: activeLang,
+            textareaProps: {
+              spellCheck: false,
+              placeholder: "在这里写代码，或先点「恢复模板」",
+              "aria-label": "代码编辑器",
+              onChange: (ev) => set({ codeText: ev.target.value }),
+            },
+          }),
+          h(
+            "div",
+            { className: "lc-row lc-row-tight" },
             h(
               "button",
               {
                 type: "button",
                 className: "lc-btn",
-                onClick: () => void copyText(extractFirstCodeBlock(snap.solveText) || snap.solveText),
+                onClick: () => set({ codeText: snip && snip.code ? snip.code : "" }),
+              },
+              "恢复模板",
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                className: "lc-btn",
+                onClick: () => void copyText(snap.codeText),
               },
               "复制代码",
             ),
@@ -1747,14 +1871,45 @@ function QuestionView() {
               "button",
               {
                 type: "button",
-                className: "lc-btn",
-                onClick: () => void saveSolutionFile(ctx),
+                className: "lc-btn lc-btn-primary",
+                disabled: !canJudge,
+                title: !signedIn ? "先登录力扣" : editable ? "" : "这道题不支持在线运行",
+                onClick: () => void runJudge(ctx, "test"),
               },
-              "写入插件目录",
+              snap.judgeRunning && snap.judgeKind === "test"
+                ? snap.judgePhase === "polling"
+                  ? "判题中…"
+                  : "提交中…"
+                : "运行测试用例",
             ),
+            h(
+              "button",
+              {
+                type: "button",
+                className: "lc-btn",
+                disabled: !canJudge,
+                title: !signedIn ? "先登录力扣" : editable ? "" : "这道题不支持在线提交",
+                onClick: () => void runJudge(ctx, "submit"),
+              },
+              snap.judgeRunning && snap.judgeKind === "submit"
+                ? snap.judgePhase === "polling"
+                  ? "判题中…"
+                  : "提交中…"
+                : "提交",
+            ),
+            snap.judgeRunning
+              ? h(
+                  "button",
+                  { type: "button", className: "lc-btn", onClick: () => cancelJudge() },
+                  "取消",
+                )
+              : null,
           ),
-        )
-      : null,
+          snap.judgeError ? h("div", { className: "lc-error-banner" }, snap.judgeError) : null,
+          r ? judgeResultPanel(h, r) : null,
+        ),
+      ),
+    ),
     h(ToastHost),
   );
 }
@@ -1833,6 +1988,130 @@ function PageFrame(props) {
     "div",
     { className: "lc-root" },
     h("div", { className: "lc-scroll" }, h("div", { className: "lc-page" }, props.children)),
+  );
+}
+
+/**
+ * 题目页专用的骨架：整页不滚，两栏各自滚。
+ *
+ * 为什么不能复用 PageFrame：力扣官网的题面页是「左题面 / 右代码」，两栏高度
+ * 独立。用外层滚动 + 内层两栏的话，读完长题面往下滑，右边的编辑器会跟着滑走，
+ * 写代码时看不到题面——那就白分区了。
+ *
+ * 结构上仍是「撑满 + 裁切 + 内层滚动」，只是滚动容器下移到了两个 pane 里，
+ * 所以 `.lc-root` / `.lc-scroll` 那两层的约束一条都不能少。工具条固定在顶部
+ * 不参与滚动（`.lc-toolbar-flat` 在 split-body 之外）。
+ */
+function SplitFrame(props) {
+  const h = appCtx.react.createElement;
+  return h(
+    "div",
+    { className: "lc-root lc-root-split" },
+    h("div", { className: "lc-page lc-page-split" }, props.children),
+  );
+}
+
+/**
+ * 渲染 Markdown，并把代码块换成带语法高亮的版本。
+ *
+ * `renderMarkdown` 没有代码块钩子（只有 `extraInline` 管纯文本节点），所以
+ * 不能直接给它加高亮。但它的返回值与 `markdownBlocks()` **严格一一对应**
+ * （`blocks.map` 逐项输出，非代码块也一定会产出元素），因此可以按下标对位替换：
+ * 只有 `{type:"code"}` 那个位置换成我们自己的高亮 `<pre>`，其余原样复用。
+ *
+ * 这样既不用改共用包，也不会重复实现 Markdown 的解析与行内渲染——
+ * 表格、列表、引用块的排版仍然走共用层，和另外两个插件的产物完全一致。
+ */
+function renderMd(h, text, prefix) {
+  const nodes = renderMarkdown(h, text, { prefix });
+  const blocks = markdownBlocks(text);
+  if (!Array.isArray(nodes) || nodes.length !== blocks.length) return nodes;
+  return nodes.map((node, i) => {
+    const b = blocks[i];
+    if (!b || b.type !== "code") return node;
+    return h(
+      "pre",
+      { key: node && node.props ? node.props.key : prefix + "hl" + i, className: prefix + "-md-pre " + prefix + "-hl-block" },
+      h("code", { className: "language-" + (b.lang || "") }, highlightNodes(h, b.text, b.lang, prefix)),
+    );
+  });
+}
+
+/** token 数组 → 带类名的节点。plain / punct 不套 span，少一层 DOM。 */
+function highlightNodes(h, code, langSlug, prefix) {
+  const toks = highlightTokens(code, langSlug);
+  const out = [];
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i];
+    if (t.type === "plain" || t.type === "punct") out.push(t.text);
+    else out.push(h("span", { key: "t" + i, className: prefix + "-hl-" + t.type }, t.text));
+  }
+  return out;
+}
+
+/**
+ * 代码编辑器：下层高亮 `<pre>` + 上层透明 `textarea` 叠层。
+ *
+ * 原生 `textarea` 不能给局部文字染色，所以**必须**叠两层：下层负责颜色，
+ * 上层负责输入与光标（`color: transparent` + `caret-color` 让文字透明但光标可见）。
+ *
+ * 两层的以下属性必须**完全一致**，差一点就会错行（下层字比上层宽一个像素，
+ * 光标就慢慢偏离文字）：
+ *   font-family / font-size / line-height / padding / letter-spacing / tab-size /
+ *   white-space / word-break / border-width / box-sizing
+ * 这些全部落在 CSS 的 `.lc-code-skin` 上，两层共用同一个类，不各写一遍。
+ *
+ * 滚动也由上层 textarea 负责（它自带滚动），下层用 `position: absolute; inset: 0`
+ * 并被 `overflow: hidden` 裁切。两层同步靠「上下层同尺寸 + textarea 滚动时下层
+ * 跟着 translate」——见 `onScroll`。不做这一句，代码一长下层就和光标错位。
+ */
+function CodeEditor(props) {
+  const R = appCtx.react;
+  const h = R.createElement;
+  const ref = R.useRef(null);
+  const value = String(props.value || "");
+  const langSlug = props.langSlug || "";
+  const tp = props.textareaProps || {};
+
+  const tokens = highlightTokens(value, langSlug);
+  const spans = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.type === "plain" || t.type === "punct") spans.push(t.text);
+    else spans.push(h("span", { key: "t" + i, className: "lc-hl-" + t.type }, t.text));
+  }
+
+  const syncScroll = (ev) => {
+    const pre = ref.current;
+    if (!pre) return;
+    const el = ev && ev.target;
+    if (!el) return;
+    pre.scrollTop = el.scrollTop;
+    pre.scrollLeft = el.scrollLeft;
+  };
+
+  return h(
+    "div",
+    { className: "lc-code-wrap" },
+    h(
+      "pre",
+      { className: "lc-code-skin lc-code-view", ref, "aria-hidden": "true" },
+      // 结尾补一个换行，否则最后一行在 textarea 里还有一行的高度、下层却已经到底
+      h("code", null, spans, value.endsWith("\n") ? "​" : ""),
+    ),
+    h(
+      "textarea",
+      Object.assign({}, tp, {
+        className: "lc-code-skin lc-code-input",
+        value,
+        rows: 18,
+        // 不软换行：下层 <pre> 是 white-space: pre，长行不折。textarea 若软换行，
+        // 同一段文字两层折在不同位置，颜色会一路跑偏。CSS 里同一条规则对两层
+        // 都生效（共用 .lc-code-skin），这里不需要额外的 wrap 属性。
+        onScroll: syncScroll,
+        onChange: tp.onChange,
+      }),
+    ),
   );
 }
 
@@ -2184,8 +2463,8 @@ function SettingsSection() {
 
   return h(
     "div",
-    { className: "lc-root" },
-    h("div", { className: "lc-scroll" }, h("div", { className: "lc-settings" }, [
+    { className: "lc-settings" },
+    [
       h(
         "p",
         { className: "lc-settings-intro" },
@@ -2287,9 +2566,27 @@ function SettingsSection() {
     // 否则会变成卡片里再套一张卡片。
     h(FeedbackSection, { key: "fb" }),
     h(ToastHost),
-    ])),
+    ],
   );
 }
+
+/* ================= 中心面板（PageFrame / SplitFrame）与设置页的滚动边界 =================
+
+   这两类面板的滚动归属**不一样**，混淆过一次，记在这里：
+
+   | 面板 | 宿主给的容器 | 滚动归谁 |
+   |---|---|---|
+   | 中心面板（registerCenterTab） | 固定高度、不滚 | **插件自己** → .lc-root + .lc-scroll |
+   | 设置页（registerSettingsSection） | 不限高、宿主自己滚 | **宿主** → 根节点只能是裸容器 |
+
+   设置页原来也套了 `.lc-root{height:100%}` + `.lc-scroll{overflow-y:auto}`。
+   宿主不限制高度时，`.lc-root` 的 height:100% 退化成内容高度，`.lc-scroll`
+   于是「内容等于自身高度」永远滚不动；但它仍然是 `overflow: auto`，
+   **照样吞掉滚轮事件**，于是正文区滚不动、只有两侧宿主自己的滚动区能滚——
+   用户报的「只有在旁边滑动时才能滑动」就是这个。
+
+   参照实现：.gt-settings（github-trending）/ .wl-settings（worklog）/
+   cli 的 SettingsPanel 根节点都是裸容器。 */
 
 const CSS = `
 /* ---- 中心面板骨架 ----
@@ -2314,7 +2611,10 @@ const CSS = `
 .dark .lc-scroll { color-scheme: dark; }
 .lc-page {
   position: relative; box-sizing: border-box;
-  max-width: 960px; margin: 0 auto;
+  /* width:100% 不能省：.lc-page 是 .lc-root（flex column）的子项，而
+     flex 项的 auto 外边距会压过 align-items: stretch，宽度于是退化成
+     shrink-to-fit。折叠掉一栏后内容变少，整页就塌成内容宽度的窄条。 */
+  width: 100%; max-width: 960px; margin: 0 auto;
   padding: 20px 22px 32px;
   font-size: 13px; line-height: 1.55; color: inherit;
 }
@@ -2630,19 +2930,238 @@ ${feedbackCss("lc", {
   font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
   font-size: 12px; line-height: 1.6;
 }
-/* 代码编辑器：等宽 + 行高 1.65（12px 下 20px 行高，密集但能读）。
+/* 代码编辑器：等宽 + 行高 1.65（12.5px 下约 20.6px 行高）。
    焦点态用品牌色描边而不是硬编码 #ffa116，深色主题下同一句就能用。 */
-.lc-code-editor {
-  display: block; width: 100%; box-sizing: border-box; min-height: 200px; resize: vertical;
-  margin: 0; padding: 13px 14px; border-radius: 10px;
-  border: 1px solid var(--lc-control); background: var(--lc-raised);
-  color: var(--lc-text);
+/* ---- 代码高亮 ---- */
+/* 语法着色只用一个色系，别搞彩虹：关键字用品牌橙、字符串用绿、注释用灰。
+   深色主题里同样的三个 token 会一起变亮，不需要第二套规则。
+   不要用 color-mix()——宿主 Chromium 版本不确定，不支持时整条声明被丢。 */
+.lc-hl-keyword { color: var(--lc-hl-kw); }
+.lc-hl-literal { color: var(--lc-hl-lit); }
+.lc-hl-builtin { color: var(--lc-hl-fn); }
+.lc-hl-string { color: var(--lc-hl-str); }
+.lc-hl-comment { color: var(--lc-hl-cmt); font-style: italic; }
+.lc-hl-number { color: var(--lc-hl-num); }
+/* 高亮 token。与三条 token 定义块一起声明，深色主题只换值。 */
+.lc-root, .lc-page, .lc-settings {
+  --lc-hl-kw: #b45309;
+  --lc-hl-lit: #0b7285;
+  --lc-hl-fn: #6741d9;
+  --lc-hl-str: #2f9e44;
+  --lc-hl-cmt: #868e96;
+  --lc-hl-num: #c2410c;
+  --lc-hl-shadow: inset 0 0 0 1px var(--lc-control);
+}
+.dark .lc-root, .dark.lc-root, .dark .lc-page, .dark.lc-page, .dark .lc-settings, .dark.lc-settings {
+  --lc-hl-kw: #ffb86c;
+  --lc-hl-lit: #56cfe1;
+  --lc-hl-fn: #b197fc;
+  --lc-hl-str: #69db7c;
+  --lc-hl-cmt: #7d8590;
+  --lc-hl-num: #ffa94d;
+}
+@media (prefers-color-scheme: dark) {
+  .lc-root, .lc-page, .lc-settings {
+    --lc-hl-kw: #ffb86c;
+    --lc-hl-lit: #56cfe1;
+    --lc-hl-fn: #b197fc;
+    --lc-hl-str: #69db7c;
+    --lc-hl-cmt: #7d8590;
+    --lc-hl-num: #ffa94d;
+  }
+}
+/* Markdown 代码块里的高亮：行内背景沿用 markdownCss 的 pre 规则，
+   这里只补等宽字号，别的别动——那是共用层的排版。 */
+.lc-hl-block { position: relative; }
+.lc-hl-block code {
   font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
-  font-size: 12.5px; line-height: 1.65; tab-size: 4;
+  font-size: 12.5px;
+}
+/* ---- 叠层代码编辑器 ----
+   上层 textarea 负责输入 / 光标 / 滚动，下层 pre 只负责颜色。
+   凡是影响「文字落在哪」的属性，两层必须逐字一致——字号、行高、padding、
+   letter-spacing、tab-size、white-space、word-break、边框宽度、box-sizing。
+   所以共用同一个 .lc-code-skin，不各写一遍：任何一侧改了都会立刻错行。 */
+.lc-code-wrap {
+  position: relative; display: block;
+  border: 1px solid var(--lc-control); border-radius: 10px;
+  background: var(--lc-raised);
   transition: border-color .16s ease, box-shadow .16s ease;
 }
-.lc-code-editor:hover { border-color: var(--lc-muted2); }
-.lc-code-editor:focus { outline: 2px solid var(--lc-accent); outline-offset: 1px; border-color: var(--lc-accent); }
+.lc-code-wrap:hover { border-color: var(--lc-muted2); }
+.lc-code-wrap:focus-within { border-color: var(--lc-accent); box-shadow: 0 0 0 1px var(--lc-accent); }
+.lc-code-skin {
+  margin: 0; border: 0; padding: 12px 13px; box-sizing: border-box;
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 12.5px; line-height: 1.65; letter-spacing: 0; tab-size: 4;
+  white-space: pre; word-break: normal; overflow-wrap: normal;
+}
+/* 下层：被裁切的着色层。宽度必须和 textarea 的滚动内容一致，否则
+   横向滚动时下层不动、颜色和文字分离。 */
+.lc-code-view {
+  position: absolute; inset: 0; overflow: hidden; pointer-events: none;
+  color: var(--lc-text); background: transparent;
+}
+.lc-code-view code { font: inherit; display: block; }
+/* 上层：文字透明，只留光标与选区。-webkit-text-fill-color 在部分
+   Electron 版本里比 color: transparent 更稳，两个都写。
+   高度不用写死：容器 .lc-code-wrap 已经被代码栏的 flex 拉满，
+   这里跟着 100% 走。min-height 也交给容器，textarea 上再设一次
+   会让它在矮面板里溢出容器。 */
+.lc-code-input {
+  display: block; position: relative; z-index: 1;
+  width: 100%; height: 100%; resize: none;
+  overflow: auto; background: transparent;
+  color: transparent; -webkit-text-fill-color: transparent; caret-color: var(--lc-text);
+  outline: none;
+}
+.lc-code-input::selection { background: rgba(255,161,22,.28); }
+.lc-code-input::placeholder { color: var(--lc-muted2); -webkit-text-fill-color: var(--lc-muted2); }
+/* ---- 左右分区（题目页）----
+   整页不滚，两栏各自滚：读长题面时右边编辑器不能跟着滑走。
+   滚动容器下移到了 .lc-pane-scroll，所以 .lc-root 那层的
+   「撑满 + 裁切」约束一条都不能少。 */
+.lc-root-split { height: 100%; }
+.lc-page-split {
+  display: flex; flex-direction: column;
+  height: 100%; min-height: 0; max-width: 1440px;
+  padding: 0;
+}
+.lc-page-split .lc-toolbar-flat {
+  flex: none; margin: 0; padding: 14px 22px 12px;
+  border-bottom: 1px solid var(--lc-border2);
+}
+.lc-split-body {
+  flex: 1 1 auto; min-height: 0;
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  transition: grid-template-columns .18s ease;
+}
+.lc-pane {
+  display: flex; flex-direction: column; min-height: 0; min-width: 0;
+  background: transparent;
+}
+.lc-pane-desc { border-right: 1px solid var(--lc-border2); }
+/* 栏头高度**写死**，不靠内边距撑：左栏只有一个 12px 标题（约 36px），
+   右栏还多一个 36px 的语言下拉（约 58px），两栏标题会差出 22px，
+   并排时一眼就看出来歪。定高 48px 后两栏完全对齐，下拉在栏头里
+   压到 28px（见 .lc-pane-head .lc-dd-trigger）。 */
+.lc-pane-head {
+  flex: none; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  height: 48px; box-sizing: border-box; padding: 0 22px;
+  border-bottom: 1px solid var(--lc-border2);
+  background: var(--lc-surface);
+}
+.lc-pane-head .lc-dd-trigger { height: 28px; font-size: 12px; padding: 0 9px; border-radius: 6px; }
+.lc-pane-title { margin: 0; font-size: 12px; font-weight: 600; letter-spacing: .04em; color: var(--lc-muted2); }
+.lc-pane-scroll {
+  flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding: 16px 22px 22px;
+}
+
+/* ---- 两栏折叠 ----
+   任一栏可单独收起；两栏不能同时收起——折另一栏时自动展开当前栏。
+   收起的那栏宽度压到一条 44px 的竖条，正文整块不渲染，另一栏吃满。
+   grid-template-columns 过渡在旧 Chromium 上可能不生效——那也只是没有
+   动画，布局仍然正确，不会出现「宽度改了但内容还在」。 */
+.lc-split-body.is-desc-collapsed { grid-template-columns: 44px minmax(0, 1fr); }
+.lc-split-body.is-code-collapsed { grid-template-columns: minmax(0, 1fr) 44px; }
+.lc-pane.is-collapsed { overflow: hidden; }
+.lc-pane.is-collapsed .lc-pane-scroll { display: none; }
+.lc-pane.is-collapsed .lc-pane-head {
+  flex: 1 1 auto;
+  flex-direction: column; align-items: center; justify-content: flex-start;
+  height: 100%; padding: 14px 0;
+  border-bottom: 0; background: transparent;
+}
+/* 折叠后语言下拉没地方放，直接藏起来——展开时它自然回来。 */
+.lc-pane.is-collapsed .lc-pane-head > .lc-dd { display: none; }
+
+/* 栏头标题做成按钮：整块可点，比单独一个小箭头好按。 */
+.lc-pane-toggle {
+  display: inline-flex; align-items: center; gap: 7px;
+  margin: 0; padding: 0; border: 0; background: transparent;
+  font: inherit; color: var(--lc-muted2); cursor: pointer; text-align: left;
+  transition: color .13s ease;
+}
+.lc-pane-toggle:hover { color: var(--lc-text); }
+.lc-pane-toggle:focus-visible { outline: 2px solid var(--lc-accent); outline-offset: 2px; border-radius: 4px; }
+/* 三角一律指向「收起的方向」：左栏朝左、右栏朝右；折叠后翻转 180 度，
+   变成指向「展开」。两栏对称，不需要记哪个是哪个。 */
+.lc-pane-caret {
+  flex: none; width: 0; height: 0;
+  border-top: 4px solid transparent; border-bottom: 4px solid transparent;
+  border-left: 5px solid currentColor;
+  transition: transform .15s ease;
+}
+.lc-pane-desc .lc-pane-caret { border-left: 0; border-right: 5px solid currentColor; }
+.lc-pane-toggle[aria-expanded="false"] .lc-pane-caret { transform: rotate(180deg); }
+/* 折叠后竖排：窄条里只有竖着的「题目描述 / 代码」，转 90 度读起来比
+   横向截断成「题目…」清楚。 */
+.lc-pane.is-collapsed .lc-pane-toggle { writing-mode: vertical-rl; letter-spacing: .12em; }
+
+/* 官网原题链接：排在标签末尾。它是动作不是元信息，所以用强调色描边，
+   免得被当成第三个话题标签。 */
+.lc-official {
+  flex: none; display: inline-flex; align-items: center; gap: 3px;
+  margin-left: 2px; padding: 1px 8px; border-radius: 4px;
+  border: 1px solid var(--lc-border2); background: transparent;
+  font-size: 11px; line-height: 1.5; color: var(--lc-accent);
+  text-decoration: none; white-space: nowrap;
+  transition: background-color .13s ease, border-color .13s ease;
+}
+.lc-official:hover { background: var(--lc-raised); border-color: var(--lc-accent); }
+.lc-official:focus-visible { outline: 2px solid var(--lc-accent); outline-offset: 2px; }
+.lc-official-arrow { font-size: 10px; opacity: .75; }
+/* 题面栏的行宽：限宽写在 .lc-desc-inner 这个共同父容器上，题面、错误横幅、
+   AI 解题区一起受同一条约束——各写一份必然对不齐。
+   之前的坑：.lc-md-desc 上的 margin: 0 auto 被后面同特异性的
+   .lc-md { margin: 8px 0 12px } 整条覆盖，题面左贴边、AI 解题区居中，
+   错开 19px。父容器没有 .lc-md 类，不会被那条规则波及。
+   力扣官网正文行宽偏窄，55~65 字符最舒服（约 46em）。 */
+.lc-desc-inner { width: 100%; max-width: 46em; margin: 0 auto; }
+/* 只剩题面一栏时放宽行宽：46em 在满屏宽度下窄得像一条竖带。 */
+.lc-split-body.is-code-collapsed .lc-desc-inner { max-width: 58em; }
+.lc-md-desc > *:first-child { margin-top: 0; }
+/* ---- 代码栏随面板高度自适应 ----
+   编辑器原来写死 400px。折叠后代码栏独占整屏，仍然只有 400px 高、
+   下面一大片空白。改成由栏目高度决定：代码栏的滚动容器排成纵向 flex，
+   编辑器吃掉「按钮行 / 判题结果」之外的全部高度。
+   只对代码栏启用，题面栏保持普通流式布局（文字高度天然不定）。 */
+.lc-pane-code .lc-pane-scroll { display: flex; flex-direction: column; }
+/* 只有编辑器需要长大；按钮行明确 flex: none，否则面板一矮它会被压扁。
+   其余子元素（错误横幅、判题结果）用 flex 默认值 0 1 auto 即可——空间
+   不够时它们先让位，编辑器有 min-height 兜底。 */
+.lc-pane-code .lc-code-wrap { flex: 1 1 auto; min-height: 180px; }
+.lc-pane-code .lc-code-input { height: 100%; }
+.lc-pane-code .lc-pane-scroll > .lc-row { flex: none; }
+/* 窄面板：两栏折成上下堆叠。宿主中心面板宽度不定，800px 以下
+   左右并排会每栏只有 380px，题面和代码都挤得读不动。 */
+@media (max-width: 820px) {
+  .lc-split-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); }
+  .lc-pane-desc { border-right: 0; border-bottom: 1px solid var(--lc-border2); }
+  /* 窄屏是上下堆叠，折叠的那栏收成一条 40px 横条，不是竖条。 */
+  .lc-split-body.is-desc-collapsed { grid-template-columns: minmax(0, 1fr); grid-template-rows: 40px minmax(0, 1fr); }
+  .lc-split-body.is-code-collapsed { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) 40px; }
+  .lc-pane.is-collapsed .lc-pane-head {
+    flex-direction: row; align-items: center; justify-content: flex-start;
+    height: auto; padding: 0 22px;
+    border-bottom: 1px solid var(--lc-border2);
+  }
+  .lc-pane.is-collapsed .lc-pane-toggle { writing-mode: horizontal-tb; letter-spacing: .12em; }
+  /* 横条里的三角统一朝下：左右朝向在堆叠布局里没有意义。 */
+  .lc-pane.is-collapsed .lc-pane-caret {
+    border-left: 4px solid transparent; border-right: 4px solid transparent;
+    border-top: 5px solid currentColor; border-bottom: 0;
+    transform: none;
+  }
+}
+/* AI 解题区：在左栏底部，与题面用一条细线隔开。 */
+.lc-solve { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--lc-border2); }
+.lc-solve-out { margin-top: 14px; }
+.lc-solve-out-title { margin: 0 0 8px; font-size: 12px; font-weight: 600; letter-spacing: .03em; color: var(--lc-muted2); }
+/* 代码区按钮行：紧贴编辑器，不要 .lc-row 的 12px 上下外边距。 */
+.lc-row-tight { margin: 10px 0 0; }
 /* AI 解题区：左标题右按钮，两行说明压在标题下。
    之前只有一个孤零零的按钮，读不出这一区是干什么的。 */
 .lc-solve-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
@@ -2704,15 +3223,33 @@ ${markdownCss("lc", {
 }
 .lc-dd.is-open .lc-dd-caret { transform: rotate(-135deg); margin-top: 3px; }
 .lc-dd-scrim { position: fixed; inset: 0; z-index: 40; }
+/* 菜单宽度不能跟触发器绑死。
+   原来写 left: 0 + right: 0，绝对定位的宽度就等于 .lc-dd（触发器）的宽度，
+   而 .lc-dd-label 又是 nowrap + ellipsis——比触发器长的选项（「已做过（12）」
+   对「全部状态」）必然被截断。用户报「下拉很多都看不见每一项的全部文字」就是这个。
+
+   为什么用 inline-flex + column 而不是给子项 width: 100%：
+   width: max-content 的容器里子项再写百分比宽度，是标准的循环依赖，
+   浏览器只能退化成按包含块（触发器）宽度算——**看起来跟没改一样**。
+   inline-flex 的 max-content 由子项内容宽度决定，子项 width: auto 即可。 */
 .lc-dd-menu {
-  position: absolute; z-index: 50; top: calc(100% + 6px); left: 0; right: 0;
+  position: absolute; z-index: 50; top: calc(100% + 6px); left: 0;
+  display: inline-flex; flex-direction: column;
+  min-width: 100%; max-width: min(360px, calc(100vw - 48px));
   max-height: 260px; overflow-y: auto; padding: 4px;
   border-radius: 8px; border: 1px solid var(--lc-border2);
   background: var(--lc-surface); color: var(--lc-text);
+  box-shadow: var(--lc-shadow-hover);
 }
+/* 靠容器右端的下拉（题目页语言选择、筛选栏）要向左展开，
+   否则 width: max-content 会越过 .lc-page 右边界，被 .lc-scroll 的
+   overflow-x: hidden 直接裁掉。 */
+.lc-section-head .lc-dd-menu, .lc-filters .lc-dd-menu { left: auto; right: 0; }
 .lc-dd.is-up .lc-dd-menu { top: auto; bottom: calc(100% + 6px); }
+/* 子项不能写 width: 100%：菜单宽度本身由 max-content（= 子项宽度）决定，
+   子项再取百分比就是循环依赖。用 align-self: stretch 让它在容器定宽后铺满。 */
 .lc-dd-item {
-  display: flex; align-items: center; gap: 8px; width: 100%; box-sizing: border-box;
+  display: flex; align-items: center; gap: 8px; align-self: stretch; box-sizing: border-box;
   text-align: left; font: inherit; font-size: 13px;
   padding: 7px 10px; border: 0; border-radius: 5px; background: transparent;
   color: inherit; cursor: pointer; outline: none;
@@ -2720,7 +3257,8 @@ ${markdownCss("lc", {
 .lc-dd-item.is-active { background: var(--lc-raised); }
 .lc-dd-item.is-disabled { opacity: .45; cursor: default; }
 .lc-dd-item.is-disabled.is-active { background: transparent; }
-.lc-dd-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 正常情况不截断（菜单会撑开）。只在 max-width 封顶时才有 ellipsis 兜底。 */
+.lc-dd-label { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .lc-dd-check { flex: none; font-size: 12px; color: var(--lc-accent); opacity: 0; }
 .lc-dd-item[aria-selected="true"] .lc-dd-check { opacity: 1; }
 .lc-dd-group { padding: 6px 10px 2px; font-size: 11px; color: var(--lc-muted2); user-select: none; }
