@@ -659,6 +659,41 @@ async function run() {
     dispose();
   }
 
+  // ---- 滚动骨架：宿主给的高度固定，必须自己撑满 + 内层滚动 ----
+  // 用户报的「界面不能滑动」就是这个：原来根容器只有 min-height: 100%，
+  // 没有高度约束也没有 overflow，宿主把面板高度固定后，超出的部分直接
+  // 不可见、也滚不到。构建、单测、冒烟当时全绿——纯 CSS 布局缺陷抓不到。
+  {
+    const { ctx, dispose } = await boot({ signedIn: true });
+    const code = (ctx.__css || "").replace(/\/\*[\s\S]*?\*\//g, "");
+    const rootRule = /\.lc-root\s*\{([^}]*)\}/.exec(code);
+    assert.ok(rootRule, "缺少 .lc-root 规则：中心面板没有撑满并裁切，超出内容会不可见");
+    assert.match(rootRule[1], /height:\s*100%/, ".lc-root 必须 height: 100%");
+    assert.match(rootRule[1], /min-height:\s*0/, ".lc-root 必须 min-height: 0（否则 flex 子项撑破容器）");
+    assert.match(rootRule[1], /overflow:\s*hidden/, ".lc-root 必须 overflow: hidden");
+
+    const scrollRule = /\.lc-scroll\s*\{([^}]*)\}/.exec(code);
+    assert.ok(scrollRule, "缺少 .lc-scroll 规则：没有滚动容器，界面滚不动");
+    assert.match(scrollRule[1], /overflow-y:\s*auto/, ".lc-scroll 必须 overflow-y: auto");
+    assert.match(scrollRule[1], /min-height:\s*0/, ".lc-scroll 必须 min-height: 0");
+    assert.match(scrollRule[1], /overscroll-behavior:\s*contain/, ".lc-scroll 要 overscroll-behavior: contain");
+
+    // 限宽必须落在滚动内容上。若放在被宿主拉伸的根上，根作为 flex item
+    // 会按内容收缩（shrink-to-fit），宽屏下卡片反而被挤成单列——预览里复现过。
+    assert.match(
+      code,
+      /\.lc-page\s*\{[^}]*max-width/s,
+      ".lc-page 必须自己 max-width：放到 .lc-root 上会被 flex 拉伸成收缩宽度",
+    );
+
+    // 三个视图都必须走 PageFrame，漏一个那页就又不能滚。
+    // PageFrame 自己内部那一处是唯一允许出现的 lc-page。
+    const head = fs.readFileSync(path.join(ROOT, "src", "main.head.js"), "utf8");
+    const pageUses = (head.match(/className:\s*"lc-page"/g) || []).length;
+    assert.equal(pageUses, 1, "不要直接写 className: 'lc-page'，用 PageFrame 包一层滚动骨架");
+    dispose();
+  }
+
   process.stdout.write("smoke ok\n");
 }
 

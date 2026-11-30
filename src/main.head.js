@@ -1308,13 +1308,13 @@ function PlansView() {
   }, [snap.authLoaded]);
 
   if (!snap.authLoaded) {
-    return h("div", { className: "lc-page" }, h("p", { className: "lc-muted" }, "加载中…"));
+    return h(PageFrame, null, h("p", { className: "lc-muted" }, "加载中…"));
   }
 
   if (!snap.signedIn && !snap.auth.session) {
     return h(
-      "div",
-      { className: "lc-page" },
+      PageFrame,
+      null,
       h(LoginGate, { onLogin: () => startLogin(ctx) }),
       h(ToastHost),
     );
@@ -1323,8 +1323,8 @@ function PlansView() {
   const list = snap.tab === "HISTORY" ? snap.history : snap.ongoing;
 
   return h(
-    "div",
-    { className: "lc-page" },
+    PageFrame,
+    null,
     h(
       "div",
       { className: "lc-toolbar" },
@@ -1388,12 +1388,12 @@ function PlanDetailView() {
   const detail = snap.planDetail;
 
   if (snap.planLoading) {
-    return h("div", { className: "lc-page" }, h("p", { className: "lc-muted" }, "加载计划详情…"));
+    return h(PageFrame, null, h("p", { className: "lc-muted" }, "加载计划详情…"));
   }
   if (!detail) {
     return h(
-      "div",
-      { className: "lc-page" },
+      PageFrame,
+      null,
       h("button", { type: "button", className: "lc-link", onClick: () => set({ view: "plans" }) }, "← 返回计划列表"),
       snap.error ? h("div", { className: "lc-error-banner" }, snap.error) : h("p", { className: "lc-muted" }, "无详情"),
     );
@@ -1410,8 +1410,8 @@ function PlanDetailView() {
   const groups = detail.planSubGroups || [];
 
   return h(
-    "div",
-    { className: "lc-page" },
+    PageFrame,
+    null,
     h(
       "div",
       { className: "lc-toolbar" },
@@ -1523,12 +1523,12 @@ function QuestionView() {
   const q = snap.question;
 
   if (snap.questionLoading) {
-    return h("div", { className: "lc-page" }, h("p", { className: "lc-muted" }, "加载题面…"));
+    return h(PageFrame, null, h("p", { className: "lc-muted" }, "加载题面…"));
   }
   if (!q) {
     return h(
-      "div",
-      { className: "lc-page" },
+      PageFrame,
+      null,
       h(
         "button",
         {
@@ -1555,8 +1555,8 @@ function QuestionView() {
   const r = snap.judgeResult;
 
   return h(
-    "div",
-    { className: "lc-page" },
+    PageFrame,
+    null,
     h(
       "div",
       { className: "lc-toolbar" },
@@ -1814,6 +1814,26 @@ function judgeResultPanel(h, r) {
   }
 
   return h("div", { className: "lc-judge " + (r.ok ? "is-ok" : "is-bad") }, rows);
+}
+
+/**
+ * 中心面板的根骨架：外层负责撑满并被裁切，内层负责滚动。
+ *
+ * **为什么必须有这一层**：宿主给中心面板的高度是固定的（和 trending /
+ * workspace-config 一样），内容超出后不会自己滚。原来只有 `min-height: 100%`，
+ * 没有任何高度约束、也没有滚动容器，结果就是**超出面板的部分直接被裁掉、无法滚动**。
+ *
+ * 内层滚动区的另一个作用是：`margin: 0 auto` 的限宽放在滚动内容上，
+ * 而不是放在被宿主拉伸的根上——根若是 flex item，`auto` 外边距会让它
+ * 按内容收缩（shrink-to-fit），宽屏下卡片反而被挤成单列。
+ */
+function PageFrame(props) {
+  const h = appCtx.react.createElement;
+  return h(
+    "div",
+    { className: "lc-root" },
+    h("div", { className: "lc-scroll" }, h("div", { className: "lc-page" }, props.children)),
+  );
 }
 
 function MainTab() {
@@ -2164,12 +2184,13 @@ function SettingsSection() {
 
   return h(
     "div",
-    { className: "lc-settings" },
-    h(
-      "p",
-      { className: "lc-settings-intro" },
-      "登录信息只保存在这台机器上；做题记录全部来自你已登录的力扣账号。",
-    ),
+    { className: "lc-root" },
+    h("div", { className: "lc-scroll" }, h("div", { className: "lc-settings" }, [
+      h(
+        "p",
+        { className: "lc-settings-intro" },
+        "登录信息只保存在这台机器上；做题记录全部来自你已登录的力扣账号。",
+      ),
 
     settingSection(
       h,
@@ -2266,19 +2287,42 @@ function SettingsSection() {
     // 否则会变成卡片里再套一张卡片。
     h(FeedbackSection, { key: "fb" }),
     h(ToastHost),
+    ])),
   );
 }
 
 const CSS = `
-.lc-page { position: relative; padding: 20px 22px 32px; font-size: 13px; line-height: 1.55; color: inherit; min-height: 100%; box-sizing: border-box; }
-/* 宽屏下限宽：之前没有 max-width，1040px 面板里一行卡片能拉到 1000px 宽，
-   每张卡片里就一行字，视觉上散成一片。 */
-.lc-page { max-width: 960px; margin: 0 auto; }
+/* ---- 中心面板骨架 ----
+   宿主给面板的高度是固定的，且面板本身是 flex 容器（trending / workspace-config
+   都是这个前提）。所以根必须是「撑满 + 裁切 + 内层滚动」，否则超出部分直接
+   不可见、也滚不到——用户看到的就是「界面不能滑动」。
+   三层各管一件事，别合并：
+     .lc-root    撑满宿主给的高度，裁掉溢出
+     .lc-scroll  唯一的滚动容器
+     .lc-page    内容与限宽（限宽放这里，放根上会被 flex 拉伸成收缩宽度） */
+.lc-root {
+  position: relative; display: flex; flex-direction: column;
+  height: 100%; min-height: 0; overflow: hidden;
+  box-sizing: border-box;
+}
+.lc-scroll {
+  flex: 1 1 auto; min-height: 0;
+  overflow-y: auto; overflow-x: hidden;
+  /* 滚到边界时不要把滚动传给宿主外层，否则整个窗口跟着跳 */
+  overscroll-behavior: contain;
+}
+.dark .lc-scroll { color-scheme: dark; }
+.lc-page {
+  position: relative; box-sizing: border-box;
+  max-width: 960px; margin: 0 auto;
+  padding: 20px 22px 32px;
+  font-size: 13px; line-height: 1.55; color: inherit;
+}
 /* 设置区：左标签 + 右卡片两栏，与 github-trending 等插件一致。
    颜色用自足 token，不依赖宿主 token 名（宿主改名会白底黑字）。
    token 同时挂在主界面容器上：ToastHost 有五处挂在 .lc-page 里，
    只在 .lc-settings 声明的话那边取不到 --lc-surface，底色静默回退成透明。 */
-.lc-page, .lc-settings {
+.lc-root, .lc-page, .lc-settings {
   /* 一套冷灰 + 一个品牌色。之前主界面用 rgba(127,127,127,.xx) 灰阶、
      设置页用这些 token，两套体系并存，同一个页面里灰的深浅对不上；
      强调色还同时有蓝 #1d5fbf、橙 #ffa116、橙 #f59f00 三种，按钮和进度条
@@ -2296,7 +2340,7 @@ const CSS = `
   max-width: 1080px; margin: 0 auto; display: flex; flex-direction: column;
   color: var(--lc-text); font-size: 14px; line-height: 1.6; container-type: inline-size;
 }
-.dark .lc-page, .dark.lc-page, .dark .lc-settings, .dark.lc-settings {
+.dark .lc-root, .dark.lc-root, .dark .lc-page, .dark.lc-page, .dark .lc-settings, .dark.lc-settings {
   --lc-text: #f2f3f5; --lc-muted2: #a3a7ad; --lc-border2: #2a2d32;
   --lc-surface: #17191c; --lc-raised: #1d2024; --lc-control: #3a3e44;
   --lc-brand: #ffa116; --lc-accent: #f2a65a;
@@ -2305,7 +2349,7 @@ const CSS = `
   --lc-shadow-hover: 0 2px 4px rgba(0,0,0,.45), 0 6px 16px rgba(0,0,0,.35);
 }
 @media (prefers-color-scheme: dark) {
-  .lc-page, .lc-settings {
+  .lc-root, .lc-page, .lc-settings {
     --lc-text: #f2f3f5; --lc-muted2: #a3a7ad; --lc-border2: #2a2d32;
     --lc-surface: #17191c; --lc-raised: #1d2024; --lc-control: #3a3e44;
     --lc-brand: #ffa116; --lc-accent: #f2a65a;

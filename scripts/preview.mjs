@@ -270,7 +270,13 @@ body { background: #eef0f3; font-family: -apple-system, "Segoe UI", "PingFang SC
 ${css}
 .frame { max-width: 880px; margin: 24px auto; border: 1px solid #dcdee2; border-radius: 12px; background: #fff; overflow: hidden; box-shadow: 0 1px 3px rgba(0,0,0,.06); }
 .frame-label { padding: 9px 16px; font-size: 12px; color: #6b7280; border-bottom: 1px solid #ececf0; background: #f7f8fa; letter-spacing: .02em; }
-.frame-body { padding: 0; }
+/* 宿主给中心面板的高度是固定的（trending / workspace-config 都靠
+   .xx-root 自己 height:100% + overflow:hidden + 内层滚动区）。
+   预览里把这一层模拟出来——否则本机看着完整、装进宿主就被裁掉。
+   data-h 让每一帧可以用不同高度：矮的那一帧专门验滚动是否真的生效。 */
+.frame-body { padding: 0; height: 760px; display: flex; flex-direction: column; overflow: hidden; }
+.frame-body > * { flex: 1; min-height: 0; }
+.frame-body[data-h="short"] { height: 300px; }
 /* 深色主题：宿主会在根节点挂 .dark，这里照样复现一遍 */
 .frame.is-dark { background: #17191c; border-color: #2a2d32; }
 .frame.is-dark .frame-label { background: #1d2024; color: #a3a7ad; border-bottom-color: #2a2d32; }
@@ -281,6 +287,8 @@ ${htmlParts.map((v) => `<div class="frame"><div class="frame-label">${esc(v.name
 <div class="frame is-dark"><div class="frame-label">计划列表 · 深色</div><div class="frame-body dark">${htmlParts[0].html}</div></div>
 <div class="frame is-dark"><div class="frame-label">题目详情 · 深色</div><div class="frame-body dark">${htmlParts[2].html}</div></div>
 <div class="frame"><div class="frame-label">登录门</div><div class="frame-body">${gateHtml}</div></div>
+<div class="frame"><div class="frame-label">计划详情 · 矮面板（验滚动：应能看到部分内容被裁、可滚动）</div><div class="frame-body" data-h="short">${htmlParts[1].html}</div></div>
+<div class="frame"><div class="frame-label">题目详情 · 矮面板</div><div class="frame-body" data-h="short">${htmlParts[2].html}</div></div>
 </body></html>`;
 
 const outFile = path.join(OUT_DIR, "index.html");
