@@ -83,6 +83,25 @@ test("completions 补关键字与内置函数", () => {
   assert.ok(!labels.includes("foo"), "文中没有的词不该凭空出现");
 });
 
+test("completions 正文里的语言词汇不标成变量", () => {
+  // Java 的 int 是关键字、Integer 是内置类型。它们正文里有，是因为语言
+  // 本来就该这么写；标成「变量」会让用户以为是自己定义的，还会把真变量挤下去。
+  const text = "class Solution {\n    int n = 0;\n    Integer x = null;\n    in";
+  const items = completions({ text, caret: text.length, langSlug: "java" });
+  const byLabel = Object.fromEntries(items.map((x) => [x.label, x.kind]));
+  assert.equal(byLabel.int, "keyword", "int 是关键字，不是变量");
+  assert.equal(byLabel.Integer, "function", "Integer 是内置类型，不是变量");
+  assert.ok(!items.some((x) => x.kind === "word" && /^(int|Integer)$/.test(x.label)));
+});
+
+test("completions 真变量仍然排在词汇前面", () => {
+  // `infor` 是用户自己的变量，`int` 是关键字：打 `inf` 时变量在前。
+  const text = "int infor = 0;\n inf";
+  const items = completions({ text, caret: text.length, langSlug: "java" });
+  assert.equal(items[0].label, "infor");
+  assert.equal(items[0].kind, "word");
+});
+
 test("completions 没有方法名与片段两类来源", () => {
   // 打 `ap`：词表里没有 append，文中也没有，就该什么也不给。
   assert.deepEqual(completions({ text: "ap", caret: 2, langSlug: "python3" }), []);

@@ -837,6 +837,12 @@ async function run() {
     // 量出的 pos 要带上量测时的 caret，渲染时对不上就先藏起来。
     // 少了这个戳，候选变化时会拿上一帧的坐标画这一帧的文字。
     assert.match(body, /pos\.caret === comp\.caret/, "弹层没校验 pos 是否属于当前光标：会先在旧位置闪一下");
+    // 方向键只改 index，**不能重建 comp 对象**：重建时漏掉 caret 会让上面的
+    // 校验判不过，弹层被 visibility:hidden——候选项的高亮是对的，只看高亮
+    // 永远测不出「按上下键没反应」。必须用 Object.assign 展开旧对象。
+    const arrow = body.slice(body.indexOf('ev.key === "ArrowDown"'), body.indexOf("acceptCompletion(cur.index)"));
+    assert.match(arrow, /Object\.assign\(\{\}, prev, \{ index:/, "方向键必须展开旧 comp 再改 index，不能重建对象");
+    assert.ok(!/setComp\(\{\s*items:?\s*cur\.items/.test(arrow), "方向键重建了 comp 对象：caret 会丢，弹层被隐藏");
     // 键盘接受必须用当前高亮项，不能写死第一条：上下键选完却被忽略，
     // 用户会以为方向键坏了。这条静态检查抓的就是这种「接线错」的 bug。
     assert.match(body, /acceptCompletion\(cur\.index\)/, "Tab/Enter 应接受 cur.index，写死索引会忽略方向键");

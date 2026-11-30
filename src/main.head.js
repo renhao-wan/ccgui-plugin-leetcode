@@ -2343,8 +2343,14 @@ function CodeEditor(props) {
       if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
         ev.preventDefault();
         const step = ev.key === "ArrowDown" ? 1 : -1;
-        const n = cur.items.length;
-        setComp({ items: cur.items, pos: cur.pos, index: (cur.index + step + n) % n });
+        setComp((prev) => {
+          if (!prev) return prev;
+          const n = prev.items.length;
+          // 用 Object.assign 展开而不是重建对象：`caret` 必须留着。
+          // 漏掉它的话，渲染时 `pos.caret === comp.caret` 判不过，弹层会被
+          // 设成 visibility:hidden——看着就是「上下键没反应」。
+          return Object.assign({}, prev, { index: (prev.index + step + n) % n });
+        });
         return;
       }
       // Enter / Tab 接受；带 Shift 或 Ctrl 时不抢——Shift+Tab 是反缩进，

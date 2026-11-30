@@ -1222,13 +1222,31 @@ function completionPrefix(text, caret) {
 }
 
 /**
+ * 一个词在当前语言里**本来是干什么的**。
+ *
+ * 正文里扫到的词不能一律当「用户的变量」：Java 的 `int` 是关键字、
+ * `Integer` 是内置类型，它们出现在正文里是因为语言本来就这么写，
+ * 标成「变量」既错又会把真正的变量挤下去。这里按词表反查一次。
+ */
+function vocabularyKind(cfg, label) {
+  if (!cfg) return "";
+  if (cfg.builtinSet && cfg.builtinSet.has(label)) return "function";
+  const lower = label.toLowerCase();
+  if (cfg.keysLower && cfg.keysLower.has(lower)) return "keyword";
+  if (cfg.litLower && cfg.litLower.has(lower)) return "literal";
+  return "";
+}
+
+/**
  * 生成候选列表。
  *
  * 排序规则（分数高的在前）：
- *   3 = 文中出现过的标识符（用户自己的变量，最可能想补）
- *   2 = 前缀匹配的内置函数
- *   1 = 前缀匹配的关键字 / 字面量
+ *   3 = 文中出现的、且不是语言词汇的标识符（用户自己的变量，最可能想补）
+ *   2 = 词表里的项：内置函数 / 关键字 / 字面量
  * 同分时短词优先——`len` 比 `length` 更可能是想打的。
+ *
+ * 注意：正文扫到的词如果本身是词汇（`int` / `Integer` / `None`），按词汇
+ * 算分与归类，不按「变量」——否则打 `in` 时第一个是标着「变量」的 `int`。
  *
  * @param {object} opts
  * @param {string} opts.text 全文
@@ -1272,13 +1290,18 @@ function completions(opts) {
   // 用语言词表切，字符串/注释里的词不进候选；没有该语言时 tokenize
   // 退回「整段 plain」，行为等同直接扫全文。**这一步不依赖 cfg**，
   // 词表里没有的语言也照样补自己的变量名。
+  //
+  // 扫到的词若是语言本身的词汇（Java 的 `int`、`Integer`），按词汇归类
+  // 计 2 分——把它标成「变量」会把真变量挤下去，用户也会以为它是自己写的。
   for (const w of wordsInText(src, langSlug)) {
-    consider(w, "word", 3);
+    const kind = vocabularyKind(cfg, w);
+    if (kind) consider(w, kind, 2);
+    else consider(w, "word", 3);
   }
   if (cfg) {
     for (const b of cfg.builtins || []) consider(b, "function", 2);
-    for (const k of cfg.keywords || []) consider(k, "keyword", 1);
-    for (const l of cfg.literals || []) consider(l, "literal", 1);
+    for (const k of cfg.keywords || []) consider(k, "keyword", 2);
+    for (const l of cfg.literals || []) consider(l, "literal", 2);
   }
 
   return [...scored.values()]
@@ -6413,8 +6436,14 @@ function CodeEditor(props) {
       if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
         ev.preventDefault();
         const step = ev.key === "ArrowDown" ? 1 : -1;
-        const n = cur.items.length;
-        setComp({ items: cur.items, pos: cur.pos, index: (cur.index + step + n) % n });
+        setComp((prev) => {
+          if (!prev) return prev;
+          const n = prev.items.length;
+          // 用 Object.assign 展开而不是重建对象：`caret` 必须留着。
+          // 漏掉它的话，渲染时 `pos.caret === comp.caret` 判不过，弹层会被
+          // 设成 visibility:hidden——看着就是「上下键没反应」。
+          return Object.assign({}, prev, { index: (prev.index + step + n) % n });
+        });
         return;
       }
       // Enter / Tab 接受；带 Shift 或 Ctrl 时不抢——Shift+Tab 是反缩进，
