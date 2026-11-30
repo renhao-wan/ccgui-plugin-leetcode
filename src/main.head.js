@@ -2050,6 +2050,86 @@ function highlightNodes(h, code, langSlug, prefix) {
 }
 
 /**
+ * 光标在着色层里的像素坐标。
+ *
+ * 补全弹层要贴着光标出现，可浏览器没有「给我 textarea 光标的坐标」的 API。
+ * 好在编辑器本来就把同一段文字渲染了一份在 `<pre>` 里（着色层），字号、行高、
+ * padding、tab-size 与 textarea 逐字一致（见 .lc-code-skin），所以直接在
+ * 这一层里量：按字符偏移走文本节点，用折叠的 Range 取矩形。
+ *
+ * 返回的坐标以 `<pre>` 左上角为原点——它 `position: absolute; inset: 0`，
+ * 和 `.lc-code-body` 的盒子完全重合，可以直接拿来给弹层做绝对定位。
+ * 量不出来时返回 null，调用方退回默认位置，不能因为定位失败就不弹。
+ */
+function caretPointInPre(pre, offset) {
+  try {
+    const doc = pre.ownerDocument;
+    // 4 就是 NodeFilter.SHOW_TEXT；这里不能引用宿主全局（可能没有 DOM 常量）。
+    const walker = doc.createTreeWalker(pre, 4, null);
+    let remaining = Math.max(0, offset);
+    let hit = null;
+    let node = walker.nextNode();
+    while (node) {
+      const len = node.nodeValue ? node.nodeValue.length : 0;
+      if (remaining <= len) {
+        hit = { node, at: remaining };
+        break;
+      }
+      remaining -= len;
+      node = walker.nextNode();
+    }
+    if (!hit) return null;
+
+    const range = doc.createRange();
+    range.setStart(hit.node, hit.at);
+    range.collapse(true);
+    const rects = range.getClientRects ? range.getClientRects() : null;
+    const r = rects && rects.length ? rects[0] : null;
+    if (!r) return null;
+    const base = pre.getBoundingClientRect();
+    // 容器尺寸一并带出来：弹层在底部要翻到光标上方、靠右时要往左收，
+    // 否则被 .lc-code-wrap 的 overflow: hidden 裁掉一截。
+    const pod = pre.parentElement;
+    return {
+      x: r.left - base.left,
+      y: r.top - base.top,
+      h: r.height || 20,
+      podH: pod ? pod.clientHeight : 0,
+      podW: pod ? pod.clientWidth : 0,
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+/** 弹层定位。默认落在光标右下，底部放不下就翻到光标上方。 */
+const COMP_W = 248;
+function compPosStyle(pos, count) {
+  const ITEM_H = 26;
+  const CHROME = 10; // 上下 padding + 边框
+  if (!pos) return { left: 8, top: 8 };
+  const est = (count || 5) * ITEM_H + CHROME;
+  const room = pos.podH || 0;
+  const below = pos.y + pos.h + 2;
+  // 右边贴边时往左收，不让弹层溢出代码区被裁掉。
+  const left = pos.podW ? Math.max(0, Math.min(pos.x, pos.podW - COMP_W - 6)) : Math.max(0, pos.x);
+  const top = room && below + est > room && pos.y - est - 2 >= 0
+    ? Math.max(0, pos.y - est - 2)
+    : below;
+  return { left, top };
+}
+
+/** 候选来源的中文短标签，显示在每一行最左边。 */
+function compKindLabel(kind) {
+  if (kind === "snippet") return "片段";
+  if (kind === "method") return "方法";
+  if (kind === "function") return "内置";
+  if (kind === "keyword") return "关键字";
+  if (kind === "literal") return "常量";
+  return "变量";
+}
+
+/**
  * 代码编辑器：行号栏 + 下层高亮 `<pre>` + 上层透明 `textarea` 叠层。
  *
  * 原生 `textarea` 不能给局部文字染色，所以**必须**叠两层：下层负责颜色，
@@ -2066,7 +2146,8 @@ function highlightNodes(h, code, langSlug, prefix) {
  * 跟着 translate」——见 `onScroll`。不做这一句，代码一长下层就和光标错位。
  *
  * 编辑增强（Tab 缩进、回车保持缩进、括号配对）的算法在 `src/lib/editor.mjs`，
- * 这里只做三件事：读 textarea 的选区、调纯函数、写回并复位光标。
+ * 补全的候选与替换在 `src/lib/complete.mjs`；这里只做三件事：读 textarea 的
+ * 选区、调纯函数、写回并复位光标。
  * 受控 textarea 每次 value 变化都会把光标甩到末尾，所以改完必须显式 setSelectionRange。
  */
 function CodeEditor(props) {
@@ -2082,6 +2163,20 @@ function CodeEditor(props) {
   // 当前行（1 起），0 表示还没定位过。只用于高亮行号，不进 store：
   // 它随光标每动一下都变，放 store 会让整棵树每按一次方向键重渲染。
   const [activeLine, setActiveLine] = R.useState(0);
+
+  /**
+   * 补全弹层状态。
+   *
+   * `items` 为空时就是关闭。没有单独的 open 标记：空列表本身已经表达了
+   * 「不显示」，少一个状态就少一处不一致。
+   * `pos` 是相对 `.lc-code-body` 的像素坐标，null 时按光标下方兜底。
+   * `index` 是当前高亮项，永远夹在 [0, items.length-1] 内。
+   */
+  const [comp, setComp] = R.useState(null);
+  // 事件回调里读最新值用。`acceptCompletion` 既被键盘调、也被弹层自己的
+  // mousedown 调，后者是上一轮渲染留下的闭包——不借助 ref 会拿到过期列表。
+  const compRef = R.useRef(null);
+  compRef.current = comp;
 
   const tokens = highlightTokens(value, langSlug);
   const spans = [];
@@ -2113,6 +2208,84 @@ function CodeEditor(props) {
   };
 
   /**
+   * 按当前光标重算候选。有选区时不补——用户正在选东西，弹层会挡住选区。
+   *
+   * `fromTextChange` 区分两种触发：改了文字 / 只挪了光标。
+   * 用户按 Esc 主动关掉后（`dismissed`），只挪光标不该把它重新弹出来；
+   * 一旦继续打字（onChange），就认为他想补了，恢复。
+   */
+  const dismissed = R.useRef(false);
+  // 接受候选后会显式 setSelectionRange，浏览器会顺带派发一次 select 事件。
+  // 那次不该被当成「用户挪了光标」重新开弹层——否则补完一个词，弹层又跳出来。
+  const justApplied = R.useRef(false);
+  const refreshCompletion = (el, fromTextChange) => {
+    if (!el) {
+      setComp(null);
+      return;
+    }
+    if (fromTextChange) {
+      dismissed.current = false;
+      justApplied.current = false;
+    } else if (dismissed.current) {
+      return;
+    } else if (justApplied.current) {
+      justApplied.current = false;
+      return;
+    }
+    if (el.selectionStart !== el.selectionEnd) {
+      if (compRef.current) setComp(null);
+      return;
+    }
+    const items = completions({
+      text: String(el.value || ""),
+      caret: el.selectionStart,
+      langSlug,
+      limit: 10,
+    });
+    if (!items.length) {
+      if (compRef.current) setComp(null);
+      return;
+    }
+    // 位置这里**不量**：此刻 React 还没把新文字写进着色层，pre 里还是上一帧
+    // 的内容，按新光标偏移去量会落到旧文本外面、量出 null。位置留空，
+    // 由下面的 useEffect 在渲染结束后补上。
+    const caret = el.selectionStart;
+    setComp((prev) => {
+      // 候选没变就不重建对象，免得一次无关的按键把用户选中的项冲回第一条。
+      const same = prev && prev.caret === caret && prev.items.length === items.length &&
+        prev.items.every((x, i) => x.label === items[i].label && x.kind === items[i].kind);
+      const index = same ? prev.index : 0;
+      return { items, index, caret, pos: same ? prev.pos : null };
+    });
+  };
+
+  // 渲染结束后量光标坐标：这一帧的 pre 已经是新文字，偏移才对得上。
+  // 只补一次——量到 pos 后就没有 null 了，不会再进这个分支。
+  R.useEffect(() => {
+    if (!comp || comp.pos) return;
+    const pre = ref.current;
+    if (!pre) return;
+    const pt = caretPointInPre(pre, comp.caret);
+    if (!pt) return;
+    setComp((prev) => (prev && !prev.pos ? Object.assign({}, prev, { pos: pt }) : prev));
+  }, [value, comp]);
+
+  /** 接受第 i 条候选。 */
+  const acceptCompletion = (i) => {
+    const cur = compRef.current;
+    const el = taRef.current;
+    if (!cur || !el) return false;
+    const item = cur.items[i];
+    if (!item) return false;
+    const r = applyCompletion(String(el.value || ""), el.selectionStart, item);
+    dismissed.current = false;
+    justApplied.current = true;
+    setComp(null);
+    apply(r.text, r.caret, r.caret);
+    return true;
+  };
+
+  /**
    * 把「新文本 + 目标选区」交出去，并在渲染后复位光标。
    *
    * 受控 textarea 改 value 之后，浏览器把光标甩到末尾——所以必须显式
@@ -2140,6 +2313,33 @@ function CodeEditor(props) {
     const text = String(el.value || "");
     const start = el.selectionStart;
     const end = el.selectionEnd;
+
+    // ---- 补全弹层开着时的按键优先 ----
+    // 顺序很重要：Tab / Enter 这时候是「接受候选」，不是缩进 / 换行；
+    // 上下键在候选里移动，不是挪光标。Esc 先关弹层、不动光标。
+    const cur = compRef.current;
+    if (cur && cur.items.length) {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        dismissed.current = true;
+        setComp(null);
+        return;
+      }
+      if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+        ev.preventDefault();
+        const step = ev.key === "ArrowDown" ? 1 : -1;
+        const n = cur.items.length;
+        setComp({ items: cur.items, pos: cur.pos, index: (cur.index + step + n) % n });
+        return;
+      }
+      // Enter / Tab 接受；带 Shift 或 Ctrl 时不抢——Shift+Tab 是反缩进，
+      // Ctrl+Enter 是别处可能绑的快捷键，都不该被补全吞掉。
+      if ((ev.key === "Tab" || ev.key === "Enter") && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
+        ev.preventDefault();
+        acceptCompletion(cur.index);
+        return;
+      }
+    }
 
     // Tab / Shift+Tab：缩进或反缩进。**必须拦掉默认行为**，否则焦点会
     // 跳出编辑器——去写代码的人按 Tab 十有八九是想缩进，不是想换控件。
@@ -2219,6 +2419,7 @@ function CodeEditor(props) {
           ref: taRef,
           rows: 18,
           spellCheck: false,
+          autoComplete: "off",
           // 不软换行：下层 <pre> 是 white-space: pre，长行不折。textarea 若软换行，
           // 同一段文字两层折在不同位置，颜色会一路跑偏。CSS 里同一条规则对两层
           // 都生效（共用 .lc-code-skin），这里不需要额外的 wrap 属性。
@@ -2227,13 +2428,48 @@ function CodeEditor(props) {
           onChange: (ev) => {
             if (typeof tp.onChange === "function") tp.onChange(ev);
             updateActiveLine(ev.target);
+            refreshCompletion(ev.target, true);
           },
-          onSelect: (ev) => updateActiveLine(ev.target),
-          onClick: (ev) => updateActiveLine(ev.target),
+          // 光标动了但文字没变：上下左右、点选、Home/End 都走这里。
+          // 不在这里重算的话，补全弹层会停在旧位置。
+          onSelect: (ev) => {
+            updateActiveLine(ev.target);
+            refreshCompletion(ev.target, false);
+          },
+          onBlur: () => setComp(null),
           onKeyUp: (ev) => updateActiveLine(ev.target),
           onFocus: (ev) => updateActiveLine(ev.target),
         }),
       ),
+      // 补全弹层：绝对定位在 .lc-code-body 里，坐标由 caretPointInPre 量出。
+      // 用 mousedown 而不是 click，且 preventDefault：否则点下去的瞬间
+      // textarea 先 blur、弹层被关掉，click 就永远收不到了。
+      comp && comp.items.length
+        ? h(
+            "div",
+            { className: "lc-comp", style: compPosStyle(comp.pos, comp.items.length), role: "listbox" },
+            comp.items.map((item, i) =>
+              h(
+                "div",
+                {
+                  key: item.kind + ":" + item.label,
+                  className: "lc-comp-item" + (i === comp.index ? " is-active" : ""),
+                  role: "option",
+                  "aria-selected": i === comp.index ? "true" : "false",
+                  onMouseDown: (ev) => {
+                    ev.preventDefault();
+                    acceptCompletion(i);
+                  },
+                  onMouseEnter: () =>
+                    setComp((prev) => (prev && prev.index !== i ? Object.assign({}, prev, { index: i }) : prev)),
+                },
+                h("span", { className: "lc-comp-kind lc-comp-kind-" + item.kind }, compKindLabel(item.kind)),
+                h("span", { className: "lc-comp-label" }, item.label),
+                item.detail ? h("span", { className: "lc-comp-detail" }, item.detail) : null,
+              ),
+            ),
+          )
+        : null,
     ),
   );
 }
@@ -3174,6 +3410,41 @@ ${feedbackCss("lc", {
 }
 .lc-code-input::selection { background: rgba(255,161,22,.28); }
 .lc-code-input::placeholder { color: var(--lc-muted2); -webkit-text-fill-color: var(--lc-muted2); }
+/* ---- 补全弹层 ----
+   绝对定位在 .lc-code-body 里，坐标由 caretPointInPre 量出（见 JS）。
+   z-index 必须高过 .lc-code-input（那是 1）：textarea 在上面接着输入，
+   但弹层不能被它盖住。
+   宽度写死 248px，是为了和 JS 里 COMP_W 的避让计算对上——改一处要改两处。
+   行高 26px 同理对应 COMP_ITEM_H；用 padding 撑高会随字体放大，估算就失效了。 */
+.lc-comp {
+  position: absolute; z-index: 6;
+  width: 248px; max-height: 264px; overflow-y: auto;
+  padding: 4px 0; box-sizing: border-box;
+  border: 1px solid var(--lc-control); border-radius: 8px;
+  background: var(--lc-surface); box-shadow: var(--lc-shadow-hover);
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+.lc-comp-item {
+  display: flex; align-items: center; gap: 8px;
+  height: 26px; padding: 0 10px; box-sizing: border-box;
+  cursor: pointer; white-space: nowrap; overflow: hidden;
+}
+.lc-comp-item.is-active { background: var(--lc-raised); }
+.lc-comp-kind {
+  flex: none; width: 34px; text-align: center;
+  font-size: 10px; font-family: inherit; line-height: 16px;
+  border-radius: 4px; color: var(--lc-muted2);
+  background: var(--lc-raised);
+}
+.lc-comp-item.is-active .lc-comp-kind { color: var(--lc-text); }
+.lc-comp-kind-snippet { color: var(--lc-accent); }
+.lc-comp-label { flex: none; color: var(--lc-text); }
+.lc-comp-detail {
+  flex: 1 1 auto; min-width: 0; text-align: right;
+  font-size: 11px; color: var(--lc-muted2);
+  overflow: hidden; text-overflow: ellipsis;
+}
 /* ---- 左右分区（题目页）----
    整页不滚，两栏各自滚：读长题面时右边编辑器不能跟着滑走。
    滚动容器下移到了 .lc-pane-scroll，所以 .lc-root 那层的

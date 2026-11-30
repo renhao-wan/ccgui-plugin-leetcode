@@ -805,6 +805,58 @@ async function run() {
     assert.match(body, /lc-gutter-inner|linesRef/, "滚动时行号列没跟着走");
   }
 
+  // ---- 代码补全 ----
+  // 补全的候选与替换逻辑在 src/lib/complete.mjs（单测覆盖），这里只确认
+  // 组件真的接上了：否则逻辑写得再好，打字时弹层也不会出现。
+  {
+    const head = fs.readFileSync(path.join(ROOT, "src", "main.head.js"), "utf8");
+    const start = head.indexOf("function CodeEditor");
+    assert.ok(start > 0, "找不到 CodeEditor");
+    const rest = head.slice(start);
+    const end = rest.indexOf("\nfunction MainTab");
+    const body = end > 0 ? rest.slice(0, end) : rest;
+
+    assert.match(body, /completions\(\{/, "编辑器没调 completions()：打字不会弹候选");
+    assert.match(body, /applyCompletion\(/, "接受候选时没调 applyCompletion()");
+    assert.match(body, /className:\s*"lc-comp"/, "没有补全弹层的容器");
+    assert.match(body, /lc-comp-item/, "补全弹层里没有候选项");
+    // 输入与光标移动都要重算：只在 onChange 里算的话，上下键挪了光标弹层会停在旧位置
+    assert.match(body, /refreshCompletion\(ev\.target, true\)/, "输入后没重算候选");
+    assert.match(body, /refreshCompletion\(ev\.target, false\)/, "光标移动后没重算候选");
+    // 有弹层时 Tab 必须先接受候选，不然它会被缩进分支吃掉
+    const tabIdx = body.indexOf('ev.key === "Tab"');
+    const compIdx = body.indexOf("cur.items.length");
+    assert.ok(compIdx > 0 && compIdx < tabIdx, "补全的按键处理必须排在 Tab 缩进之前");
+    // mousedown + preventDefault：用 click 的话 textarea 先 blur、弹层已经关了
+    assert.match(body, /onMouseDown:/, "候选项没用 mousedown：点选会被 blur 抢先关掉弹层");
+    // 弹层位置要在渲染后量，事件里量拿到的是上一帧的 pre
+    assert.match(body, /caretPointInPre/, "没有把光标坐标换算成弹层位置");
+    // 键盘接受必须用当前高亮项，不能写死第一条：上下键选完却被忽略，
+    // 用户会以为方向键坏了。这条静态检查抓的就是这种「接线错」的 bug。
+    assert.match(body, /acceptCompletion\(cur\.index\)/, "Tab/Enter 应接受 cur.index，写死索引会忽略方向键");
+    // 点选候选项要传被点的那个下标，不能统一用高亮项
+    assert.match(body, /acceptCompletion\(i\)/, "点选候选项没按下标接受");
+
+    const code = (await boot({ signedIn: true })).ctx.__css;
+    const css = code.replace(/\/\*[\s\S]*?\*\//g, "");
+    assert.match(css, /\.lc-comp\s*\{[^}]*position:\s*absolute/, "补全弹层要绝对定位在光标处");
+    assert.match(css, /\.lc-comp\s*\{[^}]*z-index:\s*[1-9]/, "补全弹层会被 textarea 盖住");
+  }
+
+  // ---- 补全模块本身：注释抑制与片段光标 ----
+  // 这几条纯逻辑由 test/complete.test.mjs 覆盖；这里只钉住「模块被真的内联
+  // 进产物」——库清单少写一项时，构建不会报错，运行时才 ReferenceError。
+  {
+    const main = fs.readFileSync(path.join(ROOT, "main.js"), "utf8");
+    assert.match(main, /function insideCommentOrString\(/, "insideCommentOrString 没被内联进产物");
+    assert.match(main, /function snippetPreview\(/, "snippetPreview 没被内联进产物");
+    assert.match(main, /\$0/, "片段的光标标记 $0 丢了：for 循环的光标会落到 } 后面");
+    const libs = (await import("../plugin.libs.mjs")).default;
+    assert.ok(libs.includes("complete"), "plugin.libs.mjs 少了 complete");
+    // 依赖顺序：complete 用到 highlight 的 langConfig/tokenize，必须排在它后面
+    assert.ok(libs.indexOf("highlight") < libs.indexOf("complete"), "complete 必须排在 highlight 之后");
+  }
+
   // ---- 题目页左右分区 ----
   {
     const { ctx, dispose } = await boot({ signedIn: true });
