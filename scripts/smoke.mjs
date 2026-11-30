@@ -751,7 +751,58 @@ async function run() {
       /\.dark[^{]*\{[^}]*--lc-hl-kw/,
       "深色主题没有重定义高亮 token（--lc-hl-*）",
     );
+
+    // ---- 行号列：必须和文本层逐行对齐 ----
+    // 最容易错的不是字号，是**行高**：让行号按内容撑高，浏览器会取整
+    // （20.625px → 21px），每行差 0.375px，200 行就偏出 75px。
+    // 所以行号必须显式 height，且这个 height 和文本层行高同源。
+    const lineNo = /\.lc-line-no\s*\{([^}]*)\}/.exec(code);
+    assert.ok(lineNo, "缺少 .lc-line-no：编辑器没有行号");
+    assert.match(lineNo[1], /height:\s*calc\(/, "行号必须显式定高，否则逐行取整会累积漂移");
+    assert.match(lineNo[1], /text-align:\s*right/, "行号要右对齐，否则个位数和三位数错开");
+    assert.match(lineNo[1], /tabular-nums/, "行号要用等宽数字，否则每行宽度不同");
+    // 字号行高必须是变量，行号列和文本层各写一份必然漂。
+    assert.match(
+      /\.lc-code-wrap\s*\{([^}]*)\}/.exec(code)[1],
+      /--lc-code-fs:\s*[\d.]+px/,
+      "字号变量要定义在 .lc-code-wrap 上：行号列是文本层的兄弟节点，定义在 .lc-code-skin 上继承不到",
+    );
+    assert.match(
+      /\.lc-code-wrap\s*\{([^}]*)\}/.exec(code)[1],
+      /--lc-code-lh:/,
+      "行高变量要定义在 .lc-code-wrap 上",
+    );
+    // 行号列要能跟着纵向滚动：syncScroll 里写的是 .lc-gutter-inner 的 transform。
+    assert.match(code, /\.lc-gutter-inner\s*\{[^}]*will-change:\s*transform/, ".lc-gutter-inner 要预留 transform");
     dispose();
+  }
+
+  // ---- 编辑器交互：Tab / 回车 / 括号配对 ----
+  // 这些都在 src/lib/editor.mjs 里，单测覆盖了边界；这里只确认组件真的
+  // 接上了它们——否则逻辑写得再好，用户按 Tab 还是跳焦点。
+  {
+    const head = fs.readFileSync(path.join(ROOT, "src", "main.head.js"), "utf8");
+    const start = head.indexOf("function CodeEditor");
+    assert.ok(start > 0, "找不到 CodeEditor");
+    const rest = head.slice(start);
+    const end = rest.indexOf("\nfunction MainTab");
+    const body = end > 0 ? rest.slice(0, end) : rest;
+
+    // 行号列必须渲染出来
+    assert.match(body, /className:\s*"lc-gutter"/, "编辑器没有行号列");
+    assert.match(body, /className:\s*"lc-line-no/, "行号列里没有逐行节点");
+    // 当前行高亮
+    assert.match(body, /is-active/, "行号没有当前行标记");
+    // 键盘处理：这三个键少一个，体验就退化成裸 textarea
+    assert.match(body, /onKeyDown/, "编辑器没挂 onKeyDown");
+    assert.match(body, /ev\.key === "Tab"/, "没处理 Tab：不拦的话焦点会跳出编辑器");
+    assert.match(body, /ev\.key === "Enter"/, "没处理回车：不能自动保持缩进");
+    // preventDefault 必须有，否则 Tab 还是切焦点、回车还是插裸换行
+    assert.match(body, /ev\.preventDefault\(\)/, "编辑器没有 preventDefault：默认行为会和新逻辑打架");
+    // 光标复位：受控 textarea 改值后光标会跳到末尾，不显式设回去就白改
+    assert.match(body, /setSelectionRange/, "编辑后没有复位光标：受控 textarea 会把光标甩到末尾");
+    // 滚动同步要带上行号列，否则滚到后面行号不动
+    assert.match(body, /lc-gutter-inner|linesRef/, "滚动时行号列没跟着走");
   }
 
   // ---- 题目页左右分区 ----

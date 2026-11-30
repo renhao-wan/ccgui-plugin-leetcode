@@ -863,6 +863,306 @@ function highlightTokens(code, langSlug) {
 
 const SUPPORTED_LANGS = Object.keys(LANGS);
 
+// ---- src/lib/editor.mjs ----
+/**
+ * 代码编辑器的**纯逻辑**：缩进、自动配对、光标换算。
+ *
+ * 这里不碰 DOM、不碰 React，全部是「文本进、文本出」的函数，所以能直接
+ * 单测。组件层（`CodeEditor`）只负责把键盘事件换算成这里的调用，再把结果
+ * 交回 store 并复位光标。
+ *
+ * 为什么不用 Monaco / CodeMirror：插件运行时零依赖，只发一个 `main.js`，
+ * 用户不跑 npm install。Monaco 压缩后也有几 MB，直接出局。能接受的代价是
+ * 没有补全和跳转定义——那两项必须有语言服务，不是补几行代码能解决的。
+ * 这里补的是「没有它就没法顺畅写代码」的那一层：Tab 缩进、回车保持缩进、
+ * 括号闭合、行号、当前行。
+ */
+
+/** 一层缩进。力扣各语言模板都用 4 个空格（C 系也是空格不是 \t），
+ *  统一 4 个，不按语言区分——多一份会漂的配置就多一处 bug。 */
+const INDENT = "    ";
+
+/**
+ * 按 `\n` 切行，行尾的 `\r` 保留在行内容里。
+ *
+ * 不能顺手把 `\r` 去掉：用户在 Windows 上粘贴的代码是 CRLF，改了就等于
+ * 替他重写文件，提交上去和本地不一致。
+ *
+ * @param {string} text
+ * @returns {string[]} 至少一项；结尾换行会产生一个空行，与编辑器显示一致
+ */
+function splitLines(text) {
+  return String(text == null ? "" : text).split("\n");
+}
+
+/**
+ * 光标所在的行号（1 起）与列号（0 起）。
+ *
+ * @param {string} text
+ * @param {number} caret
+ * @returns {{ line: number, col: number }}
+ */
+function caretPosition(text, caret) {
+  const src = String(text || "");
+  const pos = Math.max(0, Math.min(Number(caret) || 0, src.length));
+  let line = 1;
+  let last = -1;
+  for (let i = 0; i < pos; i += 1) {
+    if (src[i] === "\n") {
+      line += 1;
+      last = i;
+    }
+  }
+  return { line, col: pos - last - 1 };
+}
+
+/**
+ * 第 `line`（1 起）行的起始偏移。
+ *
+ * @param {string} text
+ * @param {number} line
+ * @returns {number}
+ */
+function lineStartOffset(text, line) {
+  const src = String(text || "");
+  const target = Math.max(1, Number(line) || 1);
+  let cur = 1;
+  for (let i = 0; i < src.length; i += 1) {
+    if (cur === target) return i;
+    if (src[i] === "\n") cur += 1;
+  }
+  return src.length;
+}
+
+/** 一行的前导空白（空格与 tab 混合时原样保留）。 */
+function leadingWhitespace(line) {
+  const m = /^[ \t]*/.exec(String(line || ""));
+  return m ? m[0] : "";
+}
+
+/** 空白串的视觉宽度：tab 按 `tabSize` 折算，用于缩进对齐判断。 */
+function indentWidth(ws, tabSize) {
+  const tab = tabSize || 4;
+  let w = 0;
+  for (const ch of String(ws || "")) w += ch === "\t" ? tab - (w % tab) : 1;
+  return w;
+}
+
+/**
+ * Tab / Shift+Tab：多行选区整体缩进或反缩进。
+ *
+ * 单行与多行走同一条路径——选中一行中间某处按 Tab，行为要和选中整行一致，
+ * 否则用户得先精确选中行首才能缩进。
+ *
+ * @param {string} text
+ * @param {number} start 选区起点
+ * @param {number} end 选区终点
+ * @param {boolean} outdent true 为 Shift+Tab
+ * @returns {{ text: string, start: number, end: number }}
+ */
+function indentSelection(text, start, end, outdent) {
+  const src = String(text || "");
+  let s = Math.max(0, Math.min(Number(start) || 0, src.length));
+  let e = Math.max(0, Math.min(Number(end) || 0, src.length));
+  if (s > e) {
+    const t = s;
+    s = e;
+    e = t;
+  }
+
+  // 选区终点正好停在换行符上时，那一行不该被算进来——否则选中到行尾按
+  // Tab，会连**下一行**一起缩进。
+  let blockEnd = e;
+  if (blockEnd > s && src[blockEnd - 1] === "\n") blockEnd -= 1;
+  const blockStart = src.lastIndexOf("\n", s - 1) + 1;
+  const block = src.slice(blockStart, Math.max(blockEnd, blockStart));
+
+  const lines = block.split("\n");
+  const out = [];
+  // 每行的插入位置（相对 blockStart）与插入长度。锚点只要在插入位置之后，
+  // 就按这个长度平移——比「算行号再累加」简单，也不会在行尾这种边界上
+  // 算错（之前 e 落在最后一行行尾时被挪进了下一行中间）。
+  const edits = [];
+  let consumed = 0;
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const line = lines[idx];
+    let changed = line;
+    let delta = 0;
+    if (outdent) {
+      // 反缩进：优先吃掉一个 tab，否则最多吃掉一层空格。
+      if (line.startsWith("\t")) {
+        changed = line.slice(1);
+        delta = -1;
+      } else if (line.startsWith(INDENT)) {
+        changed = line.slice(INDENT.length);
+        delta = -INDENT.length;
+      } else {
+        const ws = /^ {1,4}/.exec(line);
+        if (ws) {
+          changed = line.slice(ws[0].length);
+          delta = -ws[0].length;
+        }
+      }
+    } else {
+      // 空行不缩进：给空行加空格，下次在那里回车会多出一层缩进，越滚越深。
+      if (line.trim() !== "") {
+        changed = INDENT + line;
+        delta = INDENT.length;
+      }
+    }
+    if (delta !== 0) edits.push({ at: blockStart + consumed, delta });
+    out.push(changed);
+    consumed += line.length + 1;
+  }
+
+  const nextText = src.slice(0, blockStart) + out.join("\n") + src.slice(blockStart + block.length);
+
+  const shift = (anchor) => {
+    let n = anchor;
+    for (const ed of edits) if (ed.at <= anchor) n += ed.delta;
+    return clamp(n, 0, nextText.length);
+  };
+
+  return { text: nextText, start: shift(s), end: shift(e) };
+}
+
+function clamp(n, lo, hi) {
+  return Math.max(lo, Math.min(n, hi));
+}
+
+/**
+ * 回车时的自动缩进。
+ *
+ * 新行沿用当前行的前导空白；如果当前行以开括号或冒号结尾，再多缩进一层。
+ * 另外，光标正好夹在 `{}` `()` `[]` 中间时，要把右括号换到下一行并单独
+ * 缩进一层——这是写代码时回车频率最高的一种情况。
+ *
+ * @param {string} text
+ * @param {number} caret
+ * @param {number} [selectionEnd] 有选区时先删选区
+ * @returns {{ text: string, caret: number }}
+ */
+function indentOnEnter(text, caret, selectionEnd) {
+  const src = String(text || "");
+  const pos = clamp(Number(caret) || 0, 0, src.length);
+  const selEnd = selectionEnd == null ? pos : clamp(Number(selectionEnd) || 0, 0, src.length);
+  const selStart = Math.min(pos, selEnd);
+
+  // 有选区时回车等价于「删掉选区再换行」，和浏览器默认行为一致。
+  const base = src.slice(0, selStart) + src.slice(Math.max(pos, selEnd));
+  const at = selStart;
+
+  const lineBegin = base.lastIndexOf("\n", at - 1) + 1;
+  const lineEndRaw = base.indexOf("\n", at);
+  const lineEnd = lineEndRaw === -1 ? base.length : lineEndRaw;
+  const before = base.slice(lineBegin, at);
+  const after = base.slice(at, lineEnd);
+  const ws = leadingWhitespace(base.slice(lineBegin, lineEnd));
+
+  // 光标夹在成对括号中间：`{|}` → 拆成三行，中间那行多缩进一层。
+  const prevCh = before.slice(-1);
+  const nextCh = after.slice(0, 1);
+  if ((prevCh === "{" && nextCh === "}") || (prevCh === "(" && nextCh === ")") || (prevCh === "[" && nextCh === "]")) {
+    const inner = ws + INDENT;
+    const insert = "\n" + inner + "\n" + ws;
+    const next = base.slice(0, at) + insert + base.slice(at);
+    return { text: next, caret: at + 1 + inner.length };
+  }
+
+  // 行尾是开括号 / 冒号（Python 的 `:`、C 系的 `{`）：多缩一层。
+  const trimmed = before.replace(/[ \t]+$/, "");
+  const opensBlock = /[{([]$/.test(trimmed) || (trimmed.endsWith(":") && !trimmed.endsWith("::"));
+  const inner = opensBlock ? ws + INDENT : ws;
+  const insert = "\n" + inner;
+  return { text: base.slice(0, at) + insert + base.slice(at), caret: at + insert.length };
+}
+
+/**
+ * 输入收尾括号或引号时的「跳过」判断：光标右边正好是同一个字符，就不再插一个。
+ *
+ * @param {string} text
+ * @param {number} caret
+ * @param {string} char 即将输入的单个字符
+ * @returns {number|null} 需要跳到的光标位置；null 表示按普通输入处理
+ */
+function skipOverClose(text, caret, char) {
+  const src = String(text || "");
+  const pos = clamp(Number(caret) || 0, 0, src.length);
+  return src[pos] === char ? pos + 1 : null;
+}
+
+/** 开括号 → 闭括号。只收这三种，引号要按「前面是不是标识符」判断，另走一条。 */
+const PAIRS = Object.freeze({ "(": ")", "[": "]", "{": "}" });
+
+/** 引号字符集合。 */
+const QUOTES = Object.freeze(['"', "'", "`"]);
+
+/**
+ * 自动补全配对字符。
+ *
+ * 只在「后面没有可以抢的字符」时补——否则在 `foo|bar` 里打括号会得到
+ * `foo(|)bar` 之外还夹一个不该有的右边，写代码时非常烦。
+ *
+ * @param {string} text
+ * @param {number} caret
+ * @param {string} char
+ * @returns {{ text: string, caret: number }|null} null 表示不处理
+ */
+function autoPair(text, caret, char) {
+  const src = String(text || "");
+  const pos = clamp(Number(caret) || 0, 0, src.length);
+
+  if (PAIRS[char]) {
+    const next = src[pos] || "";
+    // 右边已经是可配对字符时，说明用户在「重复输入」，不补——否则
+    // 已经有 `)` 的位置再打 `(` 会变成 `())`。这一点和「右边是标识符」
+    // 同理：凡是右边有内容能接住，就让用户自己打。
+    if (next && /[\w$'"`()[\]{}]/.test(next)) return null;
+    const close = PAIRS[char];
+    return { text: src.slice(0, pos) + char + close + src.slice(pos), caret: pos + 1 };
+  }
+
+  if (QUOTES.includes(char)) {
+    const next = src[pos] || "";
+    const prev = src[pos - 1] || "";
+    // 已经在引号里、或紧跟在词后面（别名字符串之类）时不补。
+    if (next && /[\w$]/.test(next)) return null;
+    if (prev && /[\w$]/.test(prev)) return null;
+    // 单引号在 C 系里是字符字面量，在 Python 里是字符串，两者都该成对补。
+    return { text: src.slice(0, pos) + char + char + src.slice(pos), caret: pos + 1 };
+  }
+
+  return null;
+}
+
+/**
+ * 计算行号列：每行一个条目，带是否当前行。
+ *
+ * @param {number} lineCount
+ * @param {number} activeLine 1 起；0 表示没有（失焦时）
+ * @returns {Array<{ n: number, active: boolean }>}
+ */
+function lineMarkers(lineCount, activeLine) {
+  const n = Math.max(1, Number(lineCount) || 1);
+  const out = new Array(n);
+  for (let i = 0; i < n; i += 1) out[i] = { n: i + 1, active: i + 1 === activeLine };
+  return out;
+}
+
+/**
+ * 编辑后要恢复的选区。
+ *
+ * 受控 textarea 每次 `value` 变化都会把光标甩到末尾，所以组件要显式记住
+ * 「下一次渲染后光标应该在哪」。这里统一成 `{ start, end }`，没有选中时
+ * 两者相等。
+ */
+function caretRange(start, end) {
+  const a = Math.max(0, Number(start) || 0);
+  const b = end == null ? a : Math.max(0, Number(end) || 0);
+  return { start: Math.min(a, b), end: Math.max(a, b) };
+}
+
 // ---- src/lib/prompt.mjs ----
 /** AI 解题 prompt 拼装。 */
 
@@ -5650,7 +5950,7 @@ function highlightNodes(h, code, langSlug, prefix) {
 }
 
 /**
- * 代码编辑器：下层高亮 `<pre>` + 上层透明 `textarea` 叠层。
+ * 代码编辑器：行号栏 + 下层高亮 `<pre>` + 上层透明 `textarea` 叠层。
  *
  * 原生 `textarea` 不能给局部文字染色，所以**必须**叠两层：下层负责颜色，
  * 上层负责输入与光标（`color: transparent` + `caret-color` 让文字透明但光标可见）。
@@ -5664,14 +5964,24 @@ function highlightNodes(h, code, langSlug, prefix) {
  * 滚动也由上层 textarea 负责（它自带滚动），下层用 `position: absolute; inset: 0`
  * 并被 `overflow: hidden` 裁切。两层同步靠「上下层同尺寸 + textarea 滚动时下层
  * 跟着 translate」——见 `onScroll`。不做这一句，代码一长下层就和光标错位。
+ *
+ * 编辑增强（Tab 缩进、回车保持缩进、括号配对）的算法在 `src/lib/editor.mjs`，
+ * 这里只做三件事：读 textarea 的选区、调纯函数、写回并复位光标。
+ * 受控 textarea 每次 value 变化都会把光标甩到末尾，所以改完必须显式 setSelectionRange。
  */
 function CodeEditor(props) {
   const R = appCtx.react;
   const h = R.createElement;
   const ref = R.useRef(null);
+  const taRef = R.useRef(null);
+  const linesRef = R.useRef(null);
   const value = String(props.value || "");
   const langSlug = props.langSlug || "";
   const tp = props.textareaProps || {};
+
+  // 当前行（1 起），0 表示还没定位过。只用于高亮行号，不进 store：
+  // 它随光标每动一下都变，放 store 会让整棵树每按一次方向键重渲染。
+  const [activeLine, setActiveLine] = R.useState(0);
 
   const tokens = highlightTokens(value, langSlug);
   const spans = [];
@@ -5681,36 +5991,149 @@ function CodeEditor(props) {
     else spans.push(h("span", { key: "t" + i, className: "lc-hl-" + t.type }, t.text));
   }
 
+  const lines = splitLines(value);
+
   const syncScroll = (ev) => {
     const pre = ref.current;
-    if (!pre) return;
     const el = ev && ev.target;
     if (!el) return;
-    pre.scrollTop = el.scrollTop;
-    pre.scrollLeft = el.scrollLeft;
+    if (pre) {
+      pre.scrollTop = el.scrollTop;
+      pre.scrollLeft = el.scrollLeft;
+    }
+    // 行号列跟着纵向滚，横向不滚（行号永远贴左边）。
+    const ln = linesRef.current;
+    if (ln) ln.style.transform = "translateY(" + -el.scrollTop + "px)";
+  };
+
+  const updateActiveLine = (el) => {
+    if (!el) return;
+    const pos = caretPosition(el.value, el.selectionStart);
+    setActiveLine((prev) => (prev === pos.line ? prev : pos.line));
+  };
+
+  /**
+   * 把「新文本 + 目标选区」交出去，并在渲染后复位光标。
+   *
+   * 受控 textarea 改 value 之后，浏览器把光标甩到末尾——所以必须显式
+   * `setSelectionRange`。时机选在 `useEffect` 里（依赖 value），而不是
+   * 这里同步设置：React 还没把新 value 写进 DOM，同步设的选区会被下一次
+   * 渲染冲掉。
+   */
+  const pending = R.useRef(null);
+  const apply = (nextText, start, end) => {
+    pending.current = caretRange(start, end);
+    if (typeof tp.onChange === "function") tp.onChange({ target: { value: nextText } });
+  };
+  R.useEffect(() => {
+    const target = pending.current;
+    const el = taRef.current;
+    if (!target || !el) return;
+    pending.current = null;
+    el.setSelectionRange(target.start, target.end);
+    updateActiveLine(el);
+  }, [value]);
+
+  const onKeyDown = (ev) => {
+    const el = ev.target;
+    if (!el || el !== taRef.current) return;
+    const text = String(el.value || "");
+    const start = el.selectionStart;
+    const end = el.selectionEnd;
+
+    // Tab / Shift+Tab：缩进或反缩进。**必须拦掉默认行为**，否则焦点会
+    // 跳出编辑器——去写代码的人按 Tab 十有八九是想缩进，不是想换控件。
+    if (ev.key === "Tab" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+      ev.preventDefault();
+      const r = indentSelection(text, start, end, ev.shiftKey);
+      apply(r.text, r.start, r.end);
+      return;
+    }
+
+    // 回车：保持缩进；光标夹在 `{}` 中间时拆成三行。
+    if (ev.key === "Enter" && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+      ev.preventDefault();
+      const r = indentOnEnter(text, start, end);
+      apply(r.text, r.caret, r.caret);
+      return;
+    }
+
+    // 收尾括号 / 引号：右边正好是同一个字符时直接跳过去，不再插一个。
+    if (ev.key === ")" || ev.key === "]" || ev.key === "}" || ev.key === '"' || ev.key === "'" || ev.key === "`") {
+      if (start === end) {
+        const jump = skipOverClose(text, start, ev.key);
+        if (jump != null) {
+          ev.preventDefault();
+          el.setSelectionRange(jump, jump);
+          updateActiveLine(el);
+        }
+      }
+      return;
+    }
+
+    // 开括号 / 引号：自动补配对。
+    if (ev.key === "(" || ev.key === "[" || ev.key === "{" || ev.key === '"' || ev.key === "'" || ev.key === "`") {
+      // 有选区时浏览器会用输入字符替换选区，此时不该补配对。
+      if (start !== end) return;
+      const r = autoPair(text, start, ev.key);
+      if (r) {
+        ev.preventDefault();
+        apply(r.text, r.caret, r.caret);
+      }
+    }
   };
 
   return h(
     "div",
     { className: "lc-code-wrap" },
+    // 行号列：与文本层同字号行高，自己纵向滚动跟随。
     h(
-      "pre",
-      { className: "lc-code-skin lc-code-view", ref, "aria-hidden": "true" },
-      // 结尾补一个换行，否则最后一行在 textarea 里还有一行的高度、下层却已经到底
-      h("code", null, spans, value.endsWith("\n") ? "​" : ""),
+      "div",
+      { className: "lc-gutter", "aria-hidden": "true" },
+      h(
+        "div",
+        { className: "lc-gutter-inner", ref: linesRef },
+        lines.map((_, i) =>
+          h(
+            "div",
+            { key: "ln" + i, className: "lc-line-no" + (i + 1 === activeLine ? " is-active" : "") },
+            String(i + 1),
+          ),
+        ),
+      ),
     ),
     h(
-      "textarea",
-      Object.assign({}, tp, {
-        className: "lc-code-skin lc-code-input",
-        value,
-        rows: 18,
-        // 不软换行：下层 <pre> 是 white-space: pre，长行不折。textarea 若软换行，
-        // 同一段文字两层折在不同位置，颜色会一路跑偏。CSS 里同一条规则对两层
-        // 都生效（共用 .lc-code-skin），这里不需要额外的 wrap 属性。
-        onScroll: syncScroll,
-        onChange: tp.onChange,
-      }),
+      "div",
+      { className: "lc-code-body" },
+      h(
+        "pre",
+        { className: "lc-code-skin lc-code-view", ref, "aria-hidden": "true" },
+        // 结尾补一个换行，否则最后一行在 textarea 里还有一行的高度、下层却已经到底
+        h("code", null, spans, value.endsWith("\n") ? "​" : ""),
+      ),
+      h(
+        "textarea",
+        Object.assign({}, tp, {
+          className: "lc-code-skin lc-code-input",
+          value,
+          ref: taRef,
+          rows: 18,
+          spellCheck: false,
+          // 不软换行：下层 <pre> 是 white-space: pre，长行不折。textarea 若软换行，
+          // 同一段文字两层折在不同位置，颜色会一路跑偏。CSS 里同一条规则对两层
+          // 都生效（共用 .lc-code-skin），这里不需要额外的 wrap 属性。
+          onScroll: syncScroll,
+          onKeyDown,
+          onChange: (ev) => {
+            if (typeof tp.onChange === "function") tp.onChange(ev);
+            updateActiveLine(ev.target);
+          },
+          onSelect: (ev) => updateActiveLine(ev.target),
+          onClick: (ev) => updateActiveLine(ev.target),
+          onKeyUp: (ev) => updateActiveLine(ev.target),
+          onFocus: (ev) => updateActiveLine(ev.target),
+        }),
+      ),
     ),
   );
 }
@@ -6581,19 +7004,53 @@ ${feedbackCss("lc", {
    上层 textarea 负责输入 / 光标 / 滚动，下层 pre 只负责颜色。
    凡是影响「文字落在哪」的属性，两层必须逐字一致——字号、行高、padding、
    letter-spacing、tab-size、white-space、word-break、边框宽度、box-sizing。
-   所以共用同一个 .lc-code-skin，不各写一遍：任何一侧改了都会立刻错行。 */
+   所以共用同一个 .lc-code-skin，不各写一遍：任何一侧改了都会立刻错行。
+
+   字号与行高提成变量放在 .lc-code-wrap 上：行号列是文本层的**兄弟**，
+   不是后代，写在 .lc-code-skin 上它继承不到。 */
 .lc-code-wrap {
-  position: relative; display: block;
+  position: relative; display: flex; flex-direction: row;
+  --lc-code-fs: 12.5px;
+  --lc-code-lh: 1.65;
   border: 1px solid var(--lc-control); border-radius: 10px;
-  background: var(--lc-raised);
+  background: var(--lc-raised); overflow: hidden;
   transition: border-color .16s ease, box-shadow .16s ease;
 }
 .lc-code-wrap:hover { border-color: var(--lc-muted2); }
 .lc-code-wrap:focus-within { border-color: var(--lc-accent); box-shadow: 0 0 0 1px var(--lc-accent); }
+/* 行号列：宽度固定、自己不滚，内部随 textarea 纵向平移（见 syncScroll）。
+   行号必须和代码同字号同行高，差一点就从第一行开始越错越多。
+   padding-top 要和 .lc-code-skin 的上 padding 对齐，否则行号整体偏上。 */
+.lc-gutter {
+  flex: none; width: 46px; overflow: hidden; position: relative;
+  border-right: 1px solid var(--lc-border2);
+  background: var(--lc-raised);
+  user-select: none;
+}
+.lc-gutter-inner {
+  padding: 12px 0;
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  font-size: var(--lc-code-fs, 12.5px);
+  line-height: var(--lc-code-lh, 1.65);
+  will-change: transform;
+}
+.lc-line-no {
+  /* 高度钉死成行高。让浏览器按内容撑高会取整成 21px，而父级行高是
+     20.625px，每行差 0.375px——一百行就偏出 37px，行号和代码彻底错位。
+     calc 里不能写行高数字（1.65 是倍数不是长度），所以直接算出来。 */
+  height: calc(var(--lc-code-fs, 12.5px) * var(--lc-code-lh, 1.65));
+  padding: 0 10px 0 0; text-align: right;
+  color: var(--lc-muted2); opacity: .62;
+  font-variant-numeric: tabular-nums;
+}
+/* 当前行号加深，给「我在第几行」一个落点——官方网站也有。 */
+.lc-line-no.is-active { color: var(--lc-text); opacity: 1; font-weight: 600; }
+.lc-code-body { position: relative; flex: 1 1 auto; min-width: 0; height: 100%; }
 .lc-code-skin {
   margin: 0; border: 0; padding: 12px 13px; box-sizing: border-box;
   font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
-  font-size: 12.5px; line-height: 1.65; letter-spacing: 0; tab-size: 4;
+  font-size: var(--lc-code-fs); line-height: var(--lc-code-lh);
+  letter-spacing: 0; tab-size: 4;
   white-space: pre; word-break: normal; overflow-wrap: normal;
 }
 /* 下层：被裁切的着色层。宽度必须和 textarea 的滚动内容一致，否则
