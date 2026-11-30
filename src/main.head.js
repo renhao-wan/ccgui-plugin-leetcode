@@ -26,6 +26,13 @@ const DEFAULT_CDP_PORT = 9411;
 let appCtx = null;
 let activateSeq = 0;
 let fetchSeq = 0;
+/**
+ * 题面/计划详情的代际号。两者都写「当前正在看什么」那组键
+ * （question / questionSlug / planDetail / planSlug），而网络是乱序的：
+ * 快速点 A 再点 B，B 先回、A 后回时，页面会显示 A 的题面配 B 的链接，
+ * 判题请求的 slug 与 questionId 也会来自两道不同的题。
+ */
+let detailSeq = 0;
 let solveSeq = 0;
 let judgeSeq = 0;
 let loginPollTimer = null;
@@ -213,6 +220,18 @@ async function readDocText(ctx, rel) {
     return r && typeof r.content === "string" ? r.content : "";
   } catch {
     return "";
+  }
+}
+
+/** 删掉一个中转文件（读完就删，别把凭据留在磁盘上）。失败无妨。 */
+async function removeDoc(ctx, rel) {
+  const ds = ctx && ctx.documentStorage;
+  if (!ds || typeof ds.remove !== "function") return;
+  try {
+    const doc = await ds.readText(rel);
+    if (doc && doc.version) await ds.remove(rel, doc.version);
+  } catch {
+    /* ignore */
   }
 }
 
@@ -463,10 +482,14 @@ function stopLoginPoll() {
 }
 
 async function applyAuth(ctx, auth) {
+  const session = auth.session || "";
+  const csrf = auth.csrf || "";
+  // 只派生 session + csrf 两个 cookie。完整 cookieHeader 里是 leetcode.cn 域下
+  // 的全部 cookie，请求侧用不到，存下来只是把凭据面放大。
   const next = {
-    session: auth.session || "",
-    csrf: auth.csrf || "",
-    cookieHeader: auth.cookieHeader || buildCookieHeader(auth),
+    session,
+    csrf,
+    cookieHeader: buildCookieHeader({ session, csrf }),
     username: auth.username || "",
   };
   set({
@@ -607,6 +630,7 @@ async function loadPlans(ctx) {
 async function loadPlanDetail(ctx, planSlug, opts) {
   const slug = String(planSlug || "").trim();
   if (!slug) return;
+  const mySeq = ++detailSeq;
   // 保持视图时完全不碰 planLoading / planDetail / view：
   //   - planDetail 置空会让题目页的面包屑和题目列表消失；
   //   - planLoading 置真会让计划页闪一下「加载中」，而用户根本不在那儿。
@@ -615,6 +639,7 @@ async function loadPlanDetail(ctx, planSlug, opts) {
   if (!keepView) set({ planLoading: true, planSlug: slug, planDetail: null, error: "", view: "plan" });
   try {
     const parsed = await gql(buildPlanDetailBody(slug));
+    if (mySeq !== detailSeq) return;
     if (!parsed.ok) {
       set(Object.assign({ error: parsed.message, errorKind: parsed.kind }, keepView ? null : { planLoading: false }));
       return;
@@ -631,6 +656,7 @@ async function loadPlanDetail(ctx, planSlug, opts) {
     }
     set(Object.assign({ planDetail: detail }, keepView ? null : { planLoading: false }));
   } catch (error) {
+    if (mySeq !== detailSeq) return;
     set(Object.assign({ error: messageOf(error), errorKind: "net" }, keepView ? null : { planLoading: false }));
   }
 }
@@ -638,6 +664,15 @@ async function loadPlanDetail(ctx, planSlug, opts) {
 async function loadQuestion(ctx, titleSlug) {
   const slug = String(titleSlug || "").trim();
   if (!slug) return;
+  // 切题就把在途的两条流水线作废。不做的话：旧题的判题结果会画进新题的判题面板
+  // （runJudge 的 mySeq 守卫判不过），旧题的 AI 题解会一行行写进新题的解题区，
+  // 而新题因为 solving 还是 true 连「解题」按钮都点不了。dispose 里就是这么作废的。
+  cancelJudge();
+  cancelSolve(ctx);
+  // 题面链路的代际号。快速点 A 再点 B 时网络会乱序：B 先回、A 后回，
+  // A 的题面会覆盖 B 的，而 questionSlug 已经是 B —— 页面显示 A 的题、
+  // 官方链接指向 B、判题请求里 slug 与 questionId 来自两道不同的题。
+  const mySeq = ++detailSeq;
   const lang = store.snap.settings.defaultLang || "python3";
   set({
     questionLoading: true,
@@ -656,6 +691,7 @@ async function loadQuestion(ctx, titleSlug) {
   });
   try {
     const parsed = await gql(buildQuestionBody(slug));
+    if (mySeq !== detailSeq) return;
     if (!parsed.ok) {
       set({ questionLoading: false, error: parsed.message, errorKind: parsed.kind });
       return;
@@ -684,6 +720,7 @@ async function loadQuestion(ctx, titleSlug) {
       judgeRunning: false,
     });
   } catch (error) {
+    if (mySeq !== detailSeq) return;
     set({ questionLoading: false, error: messageOf(error), errorKind: "net" });
   }
 }
@@ -749,6 +786,9 @@ async function loadBrowsers(ctx) {
     const list = parsed && Array.isArray(parsed.browsers) ? parsed.browsers : [];
     set({ browsers: list, browsersLoaded: true });
   } catch {
+    // 旧一代探测失败时不能把新实例标成「已探测过、没有浏览器」：
+    // browsersLoaded 一旦置真就会挡住再次探测，用户只能手动静默等到重扫。
+    if (mySeq !== activateSeq) return;
     set({ browsers: [], browsersLoaded: true });
   }
 }
@@ -860,6 +900,8 @@ async function startLogin(ctx) {
             set({ loginPhase: "error", loginMessage: "登录结果缺少 session" });
             return;
           }
+          // 凭据已经进内存与 storage：这个中转文件没有留着的理由。
+          await removeDoc(ctx, "login-status.json");
           await applyAuth(ctx, auth);
           set({
             loginPhase: "done",
@@ -873,6 +915,8 @@ async function startLogin(ctx) {
           return;
         }
         const msg = (st && st.message) || (phase === "cancelled" ? "登录已取消" : "登录失败");
+        // 失败/取消也把中转文件清掉：里面可能已经写过半截 session。
+        await removeDoc(ctx, "login-status.json");
         set({ loginPhase: phase || "error", loginMessage: msg });
         showToast(msg, "err");
       })();
@@ -891,6 +935,27 @@ async function logout(ctx) {
     await ctx.bridge.invoke("plugin_exec_kill", {});
   } catch {
     /* ignore */
+  }
+  // 中转文件里是登录凭据（session/csrf），读它的轮询可能已经停了，
+  // 不能指望别人来删。
+  await removeDoc(ctx, "login-status.json");
+  // 浏览器 profile 里是 Chrome 的 Cookies 库。不删的话下次登录
+  // readAuth() 会直接从残留 cookie 里取回登录态——「退出」是假的。
+  try {
+    const root = await pluginDataDir(ctx);
+    if (root) {
+      await withTimeout(
+        ctx.bridge.invoke("plugin_exec_run", {
+          bin: "node",
+          args: [joinPath(root, "scripts", "login.mjs"), "--clean", "--profile", joinPath(root, "browser-profile")],
+          timeoutMs: 15000,
+        }),
+        20000,
+        "clean profile",
+      );
+    }
+  } catch {
+    /* 删不掉也不能挡住退出：auth 已经从内存与 storage 清掉了 */
   }
   await clearAuth(ctx, { clearData: true });
   set({ ongoing: [], history: [], planDetail: null, question: null, view: "plans" });
@@ -1113,7 +1178,29 @@ async function startSolve(ctx) {
     }
 
     if (seq !== solveSeq || session.cancelled) {
-      cancelSolve(ctx);
+      // **只清理这一轮自己**，不能调 cancelSolve()：那会 `solveSeq += 1`、
+      // 把模块级的 activeSolve 置空并 set({solving:false})。迟到的是旧轮次时，
+      // 被打断的恰好是用户刚启动的新一轮（「停止 → 立刻再解题」就能复现）。
+      session.settled = true;
+      session.cancelled = true;
+      if (session.timer) clearTimeout(session.timer);
+      if (session.off) {
+        try {
+          session.off();
+        } catch {
+          /* ignore */
+        }
+      }
+      if (activeSolve === session) activeSolve = null;
+      // start 已经真的跑起来了：宿主那侧的那一轮还在烧 token，得让它停。
+      const runId = (started && started.runId) || session.runId || "";
+      if (runId && ctx.agent && typeof ctx.agent.interrupt === "function") {
+        try {
+          ctx.agent.interrupt(runId);
+        } catch {
+          /* ignore */
+        }
+      }
       return;
     }
     session.runId = started && started.runId ? started.runId : "";
@@ -2310,7 +2397,22 @@ function CodeEditor(props) {
    */
   const pending = R.useRef(null);
   const apply = (nextText, start, end) => {
-    pending.current = caretRange(start, end);
+    // 文本没变就别记 pending。受控 textarea 的父组件不会因此重渲染，
+    // 下面那个 effect 也就不执行——pending 会一直留着，等用户敲下一个
+    // 字符时才被触发，把光标强行拉回这里。典型触发：空行上按 Tab
+    // （indentSelection 不给空行加缩进）、无缩进行按 Shift+Tab。
+    if (nextText !== value) {
+      pending.current = caretRange(start, end);
+    } else {
+      // 文本没变但光标该动（例如 Tab 在空行上），同步设一次就够了：
+      // 没有渲染在途，不会被冲掉。
+      const el = taRef.current;
+      if (el) {
+        el.setSelectionRange(start, end);
+        updateActiveLine(el);
+      }
+      return;
+    }
     if (typeof tp.onChange === "function") tp.onChange({ target: { value: nextText } });
   };
   R.useEffect(() => {
@@ -2325,6 +2427,10 @@ function CodeEditor(props) {
   const onKeyDown = (ev) => {
     const el = ev.target;
     if (!el || el !== taRef.current) return;
+    // 中文输入法还在组字时，Enter / Tab / 括号这些键是「上屏」「选候选」，
+    // 不是编辑动作。误当换行会凭空多插一行缩进，误当括号配对会吃掉候选。
+    // 宿主的要在 Chromium 上派发合成期 keydown，所以这一条必须前置。
+    if (ev.isComposing || ev.keyCode === 229) return;
     const text = String(el.value || "");
     const start = el.selectionStart;
     const end = el.selectionEnd;
@@ -3734,14 +3840,19 @@ export default function activate(ctx) {
 
   const cssDisposer = ctx.theme.injectCss(CSS);
 
-  ctx.ui.registerCommand({
+  // 所有注册都存下返回的 disposer：重复 activate / 卸载时逐个撤销。
+  // 四个插件（worklog / workspace-config / slash-palette / cli-install-audit）
+  // 一直是这么写的；这俩入口漏了之后，二次激活会在设置侧栏出现重复入口。
+  const uiDisposers = [];
+
+  uiDisposers.push(ctx.ui.registerCommand({
     key: "open",
     title: () => "力扣：打开学习计划",
     keywords: () => ["leetcode", "力扣", "学习计划", "刷题"],
     run: () => ctx.ui.openCenterTab("main"),
-  });
+  }));
 
-  ctx.ui.registerCommand({
+  uiDisposers.push(ctx.ui.registerCommand({
     key: "login",
     title: () => "力扣：登录账号",
     keywords: () => ["leetcode", "登录", "login"],
@@ -3749,17 +3860,17 @@ export default function activate(ctx) {
       ctx.ui.openSettings("main");
       void startLogin(ctx);
     },
-  });
+  }));
 
-  ctx.ui.registerCenterTab({
+  uiDisposers.push(ctx.ui.registerCenterTab({
     key: "main",
     title: () => "力扣",
     icon: Icon,
     component: MainTab,
-  });
+  }));
 
   // 没有侧栏入口时用户根本找不到刷题页——只有命令面板能打开，等于藏起来了。
-  ctx.ui.registerSidebarNav({
+  uiDisposers.push(ctx.ui.registerSidebarNav({
     key: "main",
     label: () => "力扣学习计划",
     icon: Icon,
@@ -3772,25 +3883,29 @@ export default function activate(ctx) {
       return todo > 0 ? String(todo) : null;
     },
     onOpen: () => ctx.ui.openCenterTab("main"),
-  });
+  }));
 
-  ctx.ui.registerSettingsSection({
+  uiDisposers.push(ctx.ui.registerSettingsSection({
     key: "main",
     label: () => "力扣学习计划",
     icon: Icon,
     component: SettingsSection,
-  });
+  }));
 
   void (async () => {
     try {
       const savedAuth = await ctx.storage.get("auth");
       if (mySeq !== activateSeq) return;
       if (isAuthShape(savedAuth)) {
+        // 旧版本可能存过完整 cookieHeader：这里改成按 session + csrf 重新派生，
+        // 存进 store 的就不再是整份域内 cookie。
+        const session = savedAuth.session;
+        const csrf = savedAuth.csrf || "";
         set({
           auth: {
-            session: savedAuth.session,
-            csrf: savedAuth.csrf || "",
-            cookieHeader: savedAuth.cookieHeader || buildCookieHeader(savedAuth),
+            session,
+            csrf,
+            cookieHeader: buildCookieHeader({ session, csrf }),
             username: savedAuth.username || "",
           },
           signedIn: true,
@@ -3818,10 +3933,18 @@ export default function activate(ctx) {
   return () => {
     activateSeq += 1;
     fetchSeq += 1;
+    detailSeq += 1;
     solveSeq += 1;
     stopLoginPoll();
     if (toastTimer) clearTimeout(toastTimer);
     cancelSolve(ctx);
+    for (const d of uiDisposers) {
+      try {
+        if (typeof d === "function") d();
+      } catch {
+        /* ignore */
+      }
+    }
     try {
       cssDisposer();
     } catch {

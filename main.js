@@ -150,13 +150,14 @@ function extractCsrf(header) {
 }
 
 /**
- * 用 session + csrf 拼请求 Cookie 头。已有完整 header 时优先原样返回。
+ * 用 session + csrf 拼请求 Cookie 头。
+ *
+ * 刻意**不**优先返回 `auth.cookieHeader`：那是旧版本落盘的完整域内 cookie
+ * （含埋点、A/B 分桶等与力扣接口无关的键）。存与传都只留这两个，请求头
+ * 一样能通过校验。旧数据靠这条函数自然收敛掉。
  */
 function buildCookieHeader(auth) {
   if (!auth || typeof auth !== "object") return "";
-  if (auth.cookieHeader && String(auth.cookieHeader).includes("LEETCODE_SESSION=")) {
-    return String(auth.cookieHeader);
-  }
   const parts = [];
   if (auth.session) parts.push("LEETCODE_SESSION=" + auth.session);
   if (auth.csrf) parts.push("csrftoken=" + auth.csrf);
@@ -170,7 +171,8 @@ function authFromStatus(status) {
   return {
     session,
     csrf: String(status.csrf || "").trim(),
-    cookieHeader: String(status.cookieHeader || "").trim() || buildCookieHeader({ session, csrf: status.csrf }),
+    // 状态文件里可能还有旧脚本写的 cookieHeader：忽略它，只认这两个字段。
+    cookieHeader: buildCookieHeader({ session, csrf: status.csrf }),
     username: String(status.username || "").trim(),
   };
 }
@@ -4253,7 +4255,7 @@ function createSegmented(getR, opts) {
 
 
 const MINI_WS_SOURCE = "/* 极简 WebSocket 客户端：只支持 CDP 需要的那部分\n * - 握手（HTTP Upgrade + Sec-WebSocket-Key）\n * - 文本帧收发（server→client 不掩码，client→server 必须掩码）\n * - 分片重组、ping→pong\n * 零依赖，Node 18+ 可用。\n */\nimport net from \"node:net\";\nimport crypto from \"node:crypto\";\n\n/** 编码一帧客户端 WebSocket 帧（必须掩码）。导出供单测。 */\nexport function encodeClientFrame(op, payload) {\n  const data = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);\n  const mask = crypto.randomBytes(4);\n  const len = data.length;\n  let head;\n  if (len < 126) head = Buffer.from([0x80 | op, 0x80 | len]);\n  else if (len < 65536) {\n    head = Buffer.alloc(4);\n    head[0] = 0x80 | op;\n    head[1] = 0x80 | 126;\n    head.writeUInt16BE(len, 2);\n  } else {\n    head = Buffer.alloc(10);\n    head[0] = 0x80 | op;\n    head[1] = 0x80 | 127;\n    head.writeBigUInt64BE(BigInt(len), 2);\n  }\n  const body = Buffer.from(data.map((v, i) => v ^ mask[i % 4]));\n  return Buffer.concat([head, mask, body]);\n}\n\n/**\n * 解析服务端→客户端帧流（不掩码为主）。\n * @returns {{ frames: Array<{op:number, fin:boolean, text?:string, payload:Buffer}>, rest: Buffer }}\n */\nexport function decodeServerFrames(buf) {\n  const frames = [];\n  let cur = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);\n  while (cur.length >= 2) {\n    const b0 = cur[0];\n    const b1 = cur[1];\n    const op = b0 & 0x0f;\n    const fin = (b0 & 0x80) !== 0;\n    const masked = (b1 & 0x80) !== 0;\n    let len = b1 & 0x7f;\n    let off = 2;\n    if (len === 126) {\n      if (cur.length < 4) break;\n      len = cur.readUInt16BE(2);\n      off = 4;\n    } else if (len === 127) {\n      if (cur.length < 10) break;\n      len = Number(cur.readBigUInt64BE(2));\n      off = 10;\n    }\n    const maskLen = masked ? 4 : 0;\n    if (cur.length < off + maskLen + len) break;\n    let payload = cur.subarray(off + maskLen, off + maskLen + len);\n    if (masked) {\n      const m = cur.subarray(off, off + 4);\n      payload = Buffer.from(payload.map((v, i) => v ^ m[i % 4]));\n    }\n    cur = cur.subarray(off + maskLen + len);\n    const frame = { op, fin, payload };\n    if (op === 0x1 || op === 0x0) frame.text = payload.toString(\"utf8\");\n    frames.push(frame);\n  }\n  return { frames, rest: cur };\n}\n\nexport class MiniWS {\n  constructor(url) {\n    this.url = url;\n    this.buf = Buffer.alloc(0);\n    this.handlers = [];\n    this.frag = [];\n  }\n  connect() {\n    const u = new URL(this.url);\n    const key = crypto.randomBytes(16).toString(\"base64\");\n    return new Promise((resolve, reject) => {\n      const sock = net.connect(Number(u.port), u.hostname, () => {\n        sock.write(\n          `GET ${u.pathname}${u.search} HTTP/1.1\\r\\n` +\n            `Host: ${u.host}\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\n` +\n            `Sec-WebSocket-Key: ${key}\\r\\nSec-WebSocket-Version: 13\\r\\n\\r\\n`,\n        );\n      });\n      this.sock = sock;\n      sock.on(\"error\", reject);\n      let upgraded = false;\n      sock.on(\"data\", (chunk) => {\n        if (!upgraded) {\n          this.buf = Buffer.concat([this.buf, chunk]);\n          const i = this.buf.indexOf(\"\\r\\n\\r\\n\");\n          if (i === -1) return;\n          const head = this.buf.subarray(0, i).toString();\n          // Chrome 回的是 \"HTTP/1.1 101 WebSocket Protocol Handshake\"，\n          // 不是教材里的 \"101 Switching Protocols\"。\n          if (!/^HTTP\\/1\\.[01] 101/.test(head)) {\n            return reject(new Error(\"upgrade failed: \" + head.split(\"\\r\\n\")[0]));\n          }\n          upgraded = true;\n          this.buf = this.buf.subarray(i + 4);\n          resolve();\n          if (this.buf.length) this._drain();\n          return;\n        }\n        this.buf = Buffer.concat([this.buf, chunk]);\n        this._drain();\n      });\n    });\n  }\n  _drain() {\n    while (this.buf.length >= 2) {\n      const b0 = this.buf[0];\n      const b1 = this.buf[1];\n      const op = b0 & 0x0f;\n      const fin = (b0 & 0x80) !== 0;\n      const masked = (b1 & 0x80) !== 0;\n      let len = b1 & 0x7f;\n      let off = 2;\n      if (len === 126) {\n        if (this.buf.length < 4) return;\n        len = this.buf.readUInt16BE(2);\n        off = 4;\n      } else if (len === 127) {\n        if (this.buf.length < 10) return;\n        len = Number(this.buf.readBigUInt64BE(2));\n        off = 10;\n      }\n      const maskLen = masked ? 4 : 0;\n      if (this.buf.length < off + maskLen + len) return;\n      let payload = this.buf.subarray(off + maskLen, off + maskLen + len);\n      if (masked) {\n        const m = this.buf.subarray(off, off + 4);\n        payload = Buffer.from(payload.map((v, i) => v ^ m[i % 4]));\n      }\n      this.buf = this.buf.subarray(off + maskLen + len);\n      if (op === 0x1 || op === 0x0) {\n        // 分片消息：首帧 op=0x1，续帧 op=0x0，最后一帧 FIN=1 才拼接并派发。\n        // 不按 FIN 收尾会把一条大消息拆成几条半截 JSON 派发出去。\n        this.frag.push(payload.toString(\"utf8\"));\n        if (!fin) continue;\n        const text = this.frag.join(\"\");\n        this.frag = [];\n        for (const h of this.handlers) h(text);\n      } else if (op === 0x8) {\n        this.close();\n        return;\n      } else if (op === 0x9) {\n        this._frame(0xa, payload);\n      }\n    }\n  }\n  _frame(op, payload) {\n    this.sock.write(encodeClientFrame(op, payload));\n  }\n  send(text) {\n    this._frame(0x1, Buffer.from(text, \"utf8\"));\n  }\n  onMessage(fn) {\n    this.handlers.push(fn);\n  }\n  closed() {\n    return Boolean(this.sock && (this.sock.destroyed || !this.sock.writable));\n  }\n  close() {\n    try {\n      this.sock.destroy();\n    } catch {\n      /* ignore */\n    }\n  }\n}\n";
-const LOGIN_SOURCE = "#!/usr/bin/env node\n/**\n * 力扣登录脚本：起系统 Chrome（独立 profile + CDP），等用户登录后取 cookie。\n * 由插件落盘后经 exec:node 启动；零 npm 依赖（只用 ./mini-ws.mjs）。\n *\n * 用法：\n *   node login.mjs --profile <dir> --status <file> [--port 9411] [--chrome <path>] [--timeout 300000]\n *   node login.mjs --list-browsers                    列出本机检测到的浏览器\n *   node login.mjs --scan-dir <dir> [<dir>...]        在给定目录里找浏览器可执行文件\n *\n * 状态文件 JSON：\n *   { phase: \"starting\"|\"waiting\"|\"done\"|\"error\"|\"cancelled\", ... }\n */\nimport { spawn, execFileSync } from \"node:child_process\";\nimport fs from \"node:fs\";\nimport os from \"node:os\";\nimport path from \"node:path\";\nimport { MiniWS } from \"./mini-ws.mjs\";\n\nfunction parseArgs(argv) {\n  const out = {\n    profile: \"\",\n    status: \"\",\n    port: 9411,\n    chrome: \"\",\n    timeout: 300000,\n    prefer: [],\n    listBrowsers: false,\n    scanDirs: [],\n  };\n  for (let i = 2; i < argv.length; i += 1) {\n    const a = argv[i];\n    const next = argv[i + 1];\n    if (a === \"--profile\" && next) {\n      out.profile = next;\n      i += 1;\n    } else if (a === \"--status\" && next) {\n      out.status = next;\n      i += 1;\n    } else if (a === \"--port\" && next) {\n      out.port = Number(next) || 9411;\n      i += 1;\n    } else if (a === \"--chrome\" && next) {\n      out.chrome = next;\n      i += 1;\n    } else if (a === \"--timeout\" && next) {\n      out.timeout = Number(next) || 300000;\n      i += 1;\n    } else if (a === \"--prefer\" && next) {\n      // 浏览器优先级列表，分号分隔的绝对路径\n      out.prefer = next.split(\";\").map((s) => s.trim()).filter(Boolean);\n      i += 1;\n    } else if (a === \"--list-browsers\") {\n      out.listBrowsers = true;\n    } else if (a === \"--scan-dir\") {\n      // 后面可以跟多个目录，直到下一个 -- 开头为止\n      let j = i + 1;\n      while (j < argv.length && !String(argv[j]).startsWith(\"--\")) {\n        out.scanDirs.push(argv[j]);\n        j += 1;\n      }\n      i = j - 1;\n    }\n  }\n  return out;\n}\n\nfunction writeStatus(file, obj) {\n  if (!file) return;\n  const payload = JSON.stringify({ ...obj, at: new Date().toISOString() });\n  fs.mkdirSync(path.dirname(file), { recursive: true });\n  fs.writeFileSync(file, payload, \"utf8\");\n}\n\nfunction sleep(ms) {\n  return new Promise((r) => setTimeout(r, ms));\n}\n\nfunction exists(p) {\n  try {\n    return Boolean(p) && fs.existsSync(p);\n  } catch {\n    return false;\n  }\n}\n\n/** 列出本机所有可用的 Chromium 系浏览器，按优先级排序（Chrome > Edge > 其他）。 */\nfunction detectBrowsers() {\n  const found = [];\n  const seen = new Set();\n  const add = (name, p) => {\n    if (!p || !exists(p)) return;\n    const key = p.toLowerCase();\n    if (seen.has(key)) return;\n    seen.add(key);\n    found.push({ name, path: p });\n  };\n  const plat = process.platform;\n\n  if (plat === \"win32\") {\n    // 注册表是跨安装位置的权威来源\n    for (const [exe, label] of [\n      [\"chrome.exe\", \"Google Chrome\"],\n      [\"msedge.exe\", \"Microsoft Edge\"],\n      [\"brave.exe\", \"Brave\"],\n      [\"vivaldi.exe\", \"Vivaldi\"],\n    ]) {\n      try {\n        const out = execFileSync(\n          \"reg\",\n          [\"query\", `HKLM\\\\SOFTWARE\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\App Paths\\\\${exe}`, \"/ve\"],\n          // 注册表键不存在时 reg 会往 stderr 写 ERROR 并把退出码设成 1；\n          // 不吞掉 stderr 的话，这个错误会污染 --list-browsers 的 JSON 输出。\n          { encoding: \"utf8\", stdio: [\"ignore\", \"pipe\", \"ignore\"] },\n        );\n        const m = out.match(/REG_SZ\\s+(.+\\.exe)/i);\n        if (m) add(label, m[1].trim());\n      } catch {\n        /* ignore */\n      }\n    }\n    const pf = process.env[\"PROGRAMFILES\"] || \"C:\\\\Program Files\";\n    const pf86 = process.env[\"PROGRAMFILES(X86)\"] || \"C:\\\\Program Files (x86)\";\n    const la = process.env.LOCALAPPDATA || \"\";\n    add(\"Google Chrome\", path.join(pf, \"Google\", \"Chrome\", \"Application\", \"chrome.exe\"));\n    add(\"Google Chrome\", path.join(pf86, \"Google\", \"Chrome\", \"Application\", \"chrome.exe\"));\n    add(\"Google Chrome\", path.join(la, \"Google\", \"Chrome\", \"Application\", \"chrome.exe\"));\n    add(\"Microsoft Edge\", path.join(pf86, \"Microsoft\", \"Edge\", \"Application\", \"msedge.exe\"));\n    add(\"Microsoft Edge\", path.join(pf, \"Microsoft\", \"Edge\", \"Application\", \"msedge.exe\"));\n    add(\"Microsoft Edge\", path.join(la, \"Microsoft\", \"Edge\", \"Application\", \"msedge.exe\"));\n    add(\"Brave\", path.join(pf, \"BraveSoftware\", \"Brave-Browser\", \"Application\", \"brave.exe\"));\n    add(\"Vivaldi\", path.join(la, \"Vivaldi\", \"Application\", \"vivaldi.exe\"));\n  } else if (plat === \"darwin\") {\n    add(\"Google Chrome\", \"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\");\n    add(\"Microsoft Edge\", \"/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge\");\n    add(\"Chromium\", \"/Applications/Chromium.app/Contents/MacOS/Chromium\");\n    add(\"Brave\", \"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser\");\n    add(\"Vivaldi\", \"/Applications/Vivaldi.app/Contents/MacOS/Vivaldi\");\n  } else {\n    for (const [bin, label] of [\n      [\"google-chrome\", \"Google Chrome\"],\n      [\"google-chrome-stable\", \"Google Chrome\"],\n      [\"chromium\", \"Chromium\"],\n      [\"chromium-browser\", \"Chromium\"],\n      [\"microsoft-edge\", \"Microsoft Edge\"],\n      [\"brave-browser\", \"Brave\"],\n      [\"vivaldi-stable\", \"Vivaldi\"],\n    ]) {\n      try {\n        const out = execFileSync(\"which\", [bin], { encoding: \"utf8\", stdio: [\"ignore\", \"pipe\", \"ignore\"] }).trim();\n        add(label, out);\n      } catch {\n        /* ignore */\n      }\n    }\n  }\n  return found;\n}\n\n/** 在各个系统目录里找浏览器可执行文件。返回 [{name, path}]。 */\nconst BROWSER_EXES = (() => {\n  const win = [\n    [\"chrome.exe\", \"Google Chrome\"],\n    [\"msedge.exe\", \"Microsoft Edge\"],\n    [\"brave.exe\", \"Brave\"],\n    [\"vivaldi.exe\", \"Vivaldi\"],\n    [\"chromium.exe\", \"Chromium\"],\n  ];\n  const mac = [\n    [\"Google Chrome\", \"Google Chrome\"],\n    [\"Microsoft Edge\", \"Microsoft Edge\"],\n    [\"Brave Browser\", \"Brave\"],\n    [\"Vivaldi\", \"Vivaldi\"],\n    [\"Chromium\", \"Chromium\"],\n  ];\n  const linux = [\n    [\"google-chrome\", \"Google Chrome\"],\n    [\"google-chrome-stable\", \"Google Chrome\"],\n    [\"chromium\", \"Chromium\"],\n    [\"chromium-browser\", \"Chromium\"],\n    [\"microsoft-edge\", \"Microsoft Edge\"],\n    [\"brave-browser\", \"Brave\"],\n    [\"vivaldi-stable\", \"Vivaldi\"],\n  ];\n  const plat = process.platform;\n  return plat === \"win32\" ? win : plat === \"darwin\" ? mac : linux;\n})();\n\n/**\n * 在用户指定的目录里递归找浏览器可执行文件。\n * 深度上限 4：Chrome 的布局是 App/Application/chrome.exe，\n * 再深就只是在扫无关文件了。\n */\nfunction scanDirForBrowsers(dir, depth = 0, maxDepth = 4, out = []) {\n  if (depth > maxDepth) return out;\n  let entries;\n  try {\n    entries = fs.readdirSync(dir, { withFileTypes: true });\n  } catch {\n    return out;\n  }\n  for (const ent of entries) {\n    const full = path.join(dir, ent.name);\n    if (ent.isDirectory()) {\n      // 跳过体积巨大且绝不会有浏览器的目录，避免扫整块磁盘。\n      if (/^(node_modules|\\.git|Windows|System32|SysWOW64)$/i.test(ent.name)) continue;\n      scanDirForBrowsers(full, depth + 1, maxDepth, out);\n      continue;\n    }\n    const hit = BROWSER_EXES.find(([exe]) => exe.toLowerCase() === ent.name.toLowerCase());\n    if (hit) out.push({ name: hit[1], path: full });\n    // macOS 的浏览器是 .app 包，真正的可执行文件在 Contents/MacOS 下，\n    // 上面递归会自然走进去；这里再补一条直接命中 .app 的情况。\n    if (process.platform === \"darwin\" && ent.name.endsWith(\".app\")) {\n      const label = hit ? hit[1] : ent.name.replace(/\\.app$/, \"\");\n      const exe = path.join(full, \"Contents\", \"MacOS\", label);\n      if (exists(exe)) out.push({ name: label, path: exe });\n    }\n  }\n  return out;\n}\n\nfunction detectChrome(explicit, prefs) {\n  if (explicit && exists(explicit)) return explicit;\n  // 用户排过序的优先级列表优先：挑第一个还存在且是合法浏览器的\n  if (Array.isArray(prefs)) {\n    for (const p of prefs) {\n      if (typeof p === \"string\" && exists(p)) return p;\n    }\n  }\n  const list = detectBrowsers();\n  return list.length ? list[0].path : \"\";\n}\n\nasync function waitCdp(port, ms) {\n  const deadline = Date.now() + ms;\n  while (Date.now() < deadline) {\n    try {\n      const ver = await fetch(`http://127.0.0.1:${port}/json/version`).then((r) => r.json());\n      if (ver && ver.webSocketDebuggerUrl) return ver;\n    } catch {\n      /* retry */\n    }\n    await sleep(400);\n  }\n  return null;\n}\n\nasync function listPages(port) {\n  const list = await fetch(`http://127.0.0.1:${port}/json/list`).then((r) => r.json());\n  return Array.isArray(list) ? list : [];\n}\n\nasync function main() {\n  const args = parseArgs(process.argv);\n\n  // 列出本机可用浏览器（设置页用来展示与排序），不需要 profile/status\n  if (args.listBrowsers) {\n    process.stdout.write(JSON.stringify({ ok: true, browsers: detectBrowsers() }) + \"\\n\");\n    process.exit(0);\n  }\n\n  // 在用户选的目录里找浏览器（对应设置页「选择文件夹」）\n  if (args.scanDirs.length) {\n    const found = [];\n    const seen = new Set();\n    for (const d of args.scanDirs) {\n      for (const b of scanDirForBrowsers(d)) {\n        const key = b.path.toLowerCase();\n        if (seen.has(key)) continue;\n        seen.add(key);\n        found.push(b);\n      }\n    }\n    process.stdout.write(JSON.stringify({ ok: true, browsers: found }) + \"\\n\");\n    process.exit(0);\n  }\n\n  if (!args.profile || !args.status) {\n    writeStatus(args.status || path.join(os.tmpdir(), \"lc-login-status.json\"), {\n      phase: \"error\",\n      ok: false,\n      message: \"缺少 --profile 或 --status\",\n    });\n    process.exit(2);\n  }\n\n  const chrome = detectChrome(args.chrome, args.prefer);\n  if (!chrome) {\n    writeStatus(args.status, {\n      phase: \"error\",\n      ok: false,\n      message: \"未找到 Chrome / Edge。请在设置里填写浏览器路径。\",\n    });\n    process.exit(3);\n  }\n\n  fs.mkdirSync(args.profile, { recursive: true });\n\n  let proc = null;\n  let exitInfo = null;\n\n  const probeExisting = async () => {\n    const ver = await waitCdp(args.port, 1200);\n    if (!ver) return null;\n    const pages = await listPages(args.port).catch(() => []);\n    return pages.find((t) => t.type === \"page\" && t.webSocketDebuggerUrl) || null;\n  };\n\n  // 上次脚本异常退出可能留下一个还开着调试端口的浏览器。它的 profile 会锁住，\n  // 直接起新的会失败，所以先把它关掉。注意：这里关的是「我们自己那个 profile 起的」，\n  // 因为调试端口是我们独占的。\n  const stale = await probeExisting();\n  if (stale) {\n    try {\n      const ws0 = new MiniWS(stale.webSocketDebuggerUrl);\n      await ws0.connect();\n      await new Promise((resolve) => {\n        ws0.send(JSON.stringify({ id: 1, method: \"Browser.close\" }));\n        setTimeout(resolve, 1500);\n      });\n      ws0.close();\n    } catch {\n      /* 关不掉就继续，起新的会自己报冲突 */\n    }\n    await sleep(800);\n  }\n\n  writeStatus(args.status, { phase: \"starting\", message: \"正在启动浏览器…\" });\n  proc = spawn(\n    chrome,\n    [\n      `--remote-debugging-port=${args.port}`,\n      `--user-data-dir=${args.profile}`,\n      \"--no-first-run\",\n      \"--no-default-browser-check\",\n      \"--disable-extensions\",\n      \"--window-size=1100,800\",\n      \"https://leetcode.cn/accounts/login/\",\n    ],\n    { detached: true, stdio: \"ignore\" },\n  );\n  // 浏览器启动即退出（profile 被占用、可执行文件损坏）时，不能干等超时后报\n  // 「登录超时」——用户完全看不出真实原因。留住退出信息供后面判定与报错。\n  proc.on(\"exit\", (code, signal) => {\n    exitInfo = { code, signal };\n  });\n  proc.on(\"error\", (err) => {\n    exitInfo = { code: null, signal: null, message: err && err.message ? err.message : String(err) };\n  });\n  proc.unref();\n\n  const ver = await waitCdp(args.port, 30000);\n  if (!ver) {\n    writeStatus(args.status, {\n      phase: \"error\",\n      ok: false,\n      message: exitInfo\n        ? `浏览器启动失败（退出码 ${exitInfo.code}${exitInfo.message ? \"：\" + exitInfo.message : \"\"}）`\n        : \"浏览器调试端口未就绪\",\n    });\n    process.exit(4);\n  }\n\n  let page = await probeExisting();\n  if (!page) {\n    await sleep(1000);\n    page = await probeExisting();\n  }\n  if (!page) {\n    writeStatus(args.status, { phase: \"error\", ok: false, message: \"找不到浏览器页面目标\" });\n    process.exit(5);\n  }\n\n  const ws = new MiniWS(page.webSocketDebuggerUrl);\n  await ws.connect();\n\n  let id = 0;\n  const pending = new Map();\n  ws.onMessage((t) => {\n    let d;\n    try {\n      d = JSON.parse(t);\n    } catch {\n      return;\n    }\n    if (d && pending.has(d.id)) {\n      pending.get(d.id)(d);\n      pending.delete(d.id);\n    }\n  });\n  const send = (method, params = {}) =>\n    new Promise((resolve, reject) => {\n      const mid = ++id;\n      const timer = setTimeout(() => {\n        pending.delete(mid);\n        reject(new Error(\"CDP timeout: \" + method));\n      }, 15000);\n      pending.set(mid, (d) => {\n        clearTimeout(timer);\n        resolve(d);\n      });\n      ws.send(JSON.stringify({ id: mid, method, params }));\n    });\n\n  await send(\"Network.enable\");\n\n  const readAuth = async () => {\n    const r = await send(\"Network.getCookies\", { urls: [\"https://leetcode.cn\"] });\n    const cookies = (r && r.result && r.result.cookies) || [];\n    const session = cookies.find((c) => c.name === \"LEETCODE_SESSION\");\n    const csrf = cookies.find((c) => c.name === \"csrftoken\");\n    if (!session || !session.value) return null;\n    const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join(\"; \");\n    const gql = await fetch(\"https://leetcode.cn/graphql/\", {\n      method: \"POST\",\n      headers: {\n        \"Content-Type\": \"application/json\",\n        Cookie: cookieHeader,\n        Referer: \"https://leetcode.cn/\",\n        \"User-Agent\":\n          \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\",\n      },\n      body: JSON.stringify({ query: \"query{userStatus{isSignedIn username}}\" }),\n    }).then((res) => res.json());\n    const st = gql && gql.data && gql.data.userStatus;\n    if (st && st.isSignedIn) {\n      return {\n        username: st.username || \"\",\n        session: session.value,\n        csrf: csrf ? csrf.value : \"\",\n        cookieHeader,\n      };\n    }\n    return null;\n  };\n\n  // profile 里已有登录态：直接取 cookie，关掉浏览器。\n  const existing = await readAuth();\n  if (existing) {\n    writeStatus(args.status, { phase: \"done\", ok: true, ...existing });\n    ws.close();\n    if (proc) {\n      try {\n        process.kill(proc.pid);\n      } catch {\n        /* ignore */\n      }\n    }\n    process.stdout.write(JSON.stringify({ ok: true, username: existing.username }) + \"\\n\");\n    process.exit(0);\n  }\n\n  writeStatus(args.status, {\n    phase: \"waiting\",\n    message: \"请在打开的浏览器中完成力扣登录（含滑块）\",\n  });\n\n  const deadline = Date.now() + args.timeout;\n  // 刚启动时 CDP 可能只有 service_worker、或暂时一个 page 都没有；浏览器开窗本身也要时间。\n  // 所以「探测不到 page」必须连续多次才算用户关窗，不能一次就判取消。\n  const MISS_LIMIT = 5;\n  let missStreak = 0;\n  let lastAlive = null;\n  while (Date.now() < deadline) {\n    await sleep(2500);\n    // 先看浏览器进程：真的挂了和用户关窗是两回事，报错必须分开。\n    if (exitInfo && exitInfo.code !== null && exitInfo.code !== 0) {\n      writeStatus(args.status, {\n        phase: \"error\",\n        ok: false,\n        message: `浏览器已退出（退出码 ${exitInfo.code}）`,\n      });\n      ws.close();\n      process.exit(6);\n    }\n    try {\n      const live = await listPages(args.port);\n      if (live.some((t) => t.type === \"page\")) {\n        missStreak = 0;\n        lastAlive = \"page\";\n      } else {\n        missStreak += 1;\n        lastAlive = \"no-page\";\n      }\n    } catch {\n      // 端口连不上：可能是浏览器正在退出，也可能是临时抖动。同样给宽限。\n      missStreak += 1;\n      lastAlive = \"unreachable\";\n    }\n    if (missStreak >= MISS_LIMIT) {\n      if (lastAlive === \"unreachable\" && exitInfo) {\n        writeStatus(args.status, {\n          phase: \"error\",\n          ok: false,\n          message: `浏览器已退出（退出码 ${exitInfo.code}）`,\n        });\n      } else {\n        writeStatus(args.status, { phase: \"cancelled\", ok: false, message: \"登录已取消（浏览器已关闭）\" });\n      }\n      ws.close();\n      process.exit(1);\n    }\n    try {\n      const auth = await readAuth();\n      if (auth) {\n        // 登录成功：cookie 交给插件保存，浏览器立刻关掉。\n        // 留着窗口只会让用户每次都要手动关，没有任何收益。\n        writeStatus(args.status, { phase: \"done\", ok: true, ...auth });\n        ws.close();\n        if (proc) {\n          try {\n            process.kill(proc.pid);\n          } catch {\n            /* ignore */\n          }\n        }\n        process.stdout.write(JSON.stringify({ ok: true, username: auth.username }) + \"\\n\");\n        process.exit(0);\n      }\n    } catch {\n      /* 网络抖动，继续等 */\n    }\n  }\n\n  ws.close();\n  if (proc) {\n    try {\n      process.kill(proc.pid);\n    } catch {\n      /* ignore */\n    }\n  }\n  writeStatus(args.status, { phase: \"error\", ok: false, message: \"登录超时，请重试\" });\n  process.exit(1);\n}\n\nmain().catch((err) => {\n  const msg = err && err.message ? err.message : String(err);\n  try {\n    const args = parseArgs(process.argv);\n    writeStatus(args.status, { phase: \"error\", ok: false, message: msg });\n  } catch {\n    /* ignore */\n  }\n  process.stderr.write(msg + \"\\n\");\n  process.exit(1);\n});\n";
+const LOGIN_SOURCE = "#!/usr/bin/env node\n/**\n * 力扣登录脚本：起系统 Chrome（独立 profile + CDP），等用户登录后取 cookie。\n * 由插件落盘后经 exec:node 启动；零 npm 依赖（只用 ./mini-ws.mjs）。\n *\n * 用法：\n *   node login.mjs --profile <dir> --status <file> [--port 9411] [--chrome <path>] [--timeout 300000]\n *   node login.mjs --list-browsers                    列出本机检测到的浏览器\n *   node login.mjs --scan-dir <dir> [<dir>...]        在给定目录里找浏览器可执行文件\n *   node login.mjs --clean --profile <dir>            删掉登录用的浏览器 profile（退出登录）\n *\n * 状态文件 JSON：\n *   { phase: \"starting\"|\"waiting\"|\"done\"|\"error\"|\"cancelled\", ... }\n */\nimport { spawn, execFileSync } from \"node:child_process\";\nimport fs from \"node:fs\";\nimport os from \"node:os\";\nimport path from \"node:path\";\nimport { MiniWS } from \"./mini-ws.mjs\";\n\nfunction parseArgs(argv) {\n  const out = {\n    profile: \"\",\n    status: \"\",\n    port: 9411,\n    chrome: \"\",\n    timeout: 300000,\n    prefer: [],\n    listBrowsers: false,\n    scanDirs: [],\n    clean: false,\n  };\n  for (let i = 2; i < argv.length; i += 1) {\n    const a = argv[i];\n    const next = argv[i + 1];\n    if (a === \"--profile\" && next) {\n      out.profile = next;\n      i += 1;\n    } else if (a === \"--status\" && next) {\n      out.status = next;\n      i += 1;\n    } else if (a === \"--port\" && next) {\n      out.port = Number(next) || 9411;\n      i += 1;\n    } else if (a === \"--chrome\" && next) {\n      out.chrome = next;\n      i += 1;\n    } else if (a === \"--timeout\" && next) {\n      out.timeout = Number(next) || 300000;\n      i += 1;\n    } else if (a === \"--prefer\" && next) {\n      // 浏览器优先级列表，分号分隔的绝对路径\n      out.prefer = next.split(\";\").map((s) => s.trim()).filter(Boolean);\n      i += 1;\n    } else if (a === \"--list-browsers\") {\n      out.listBrowsers = true;\n    } else if (a === \"--clean\") {\n      out.clean = true;\n    } else if (a === \"--scan-dir\") {\n      // 后面可以跟多个目录，直到下一个 -- 开头为止\n      let j = i + 1;\n      while (j < argv.length && !String(argv[j]).startsWith(\"--\")) {\n        out.scanDirs.push(argv[j]);\n        j += 1;\n      }\n      i = j - 1;\n    }\n  }\n  return out;\n}\n\nfunction writeStatus(file, obj) {\n  if (!file) return;\n  const payload = JSON.stringify({ ...obj, at: new Date().toISOString() });\n  fs.mkdirSync(path.dirname(file), { recursive: true });\n  fs.writeFileSync(file, payload, \"utf8\");\n}\n\nfunction sleep(ms) {\n  return new Promise((r) => setTimeout(r, ms));\n}\n\nfunction exists(p) {\n  try {\n    return Boolean(p) && fs.existsSync(p);\n  } catch {\n    return false;\n  }\n}\n\n/** 列出本机所有可用的 Chromium 系浏览器，按优先级排序（Chrome > Edge > 其他）。 */\nfunction detectBrowsers() {\n  const found = [];\n  const seen = new Set();\n  const add = (name, p) => {\n    if (!p || !exists(p)) return;\n    const key = p.toLowerCase();\n    if (seen.has(key)) return;\n    seen.add(key);\n    found.push({ name, path: p });\n  };\n  const plat = process.platform;\n\n  if (plat === \"win32\") {\n    // 注册表是跨安装位置的权威来源\n    for (const [exe, label] of [\n      [\"chrome.exe\", \"Google Chrome\"],\n      [\"msedge.exe\", \"Microsoft Edge\"],\n      [\"brave.exe\", \"Brave\"],\n      [\"vivaldi.exe\", \"Vivaldi\"],\n    ]) {\n      try {\n        const out = execFileSync(\n          \"reg\",\n          [\"query\", `HKLM\\\\SOFTWARE\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\App Paths\\\\${exe}`, \"/ve\"],\n          // 注册表键不存在时 reg 会往 stderr 写 ERROR 并把退出码设成 1；\n          // 不吞掉 stderr 的话，这个错误会污染 --list-browsers 的 JSON 输出。\n          { encoding: \"utf8\", stdio: [\"ignore\", \"pipe\", \"ignore\"] },\n        );\n        const m = out.match(/REG_SZ\\s+(.+\\.exe)/i);\n        if (m) add(label, m[1].trim());\n      } catch {\n        /* ignore */\n      }\n    }\n    const pf = process.env[\"PROGRAMFILES\"] || \"C:\\\\Program Files\";\n    const pf86 = process.env[\"PROGRAMFILES(X86)\"] || \"C:\\\\Program Files (x86)\";\n    const la = process.env.LOCALAPPDATA || \"\";\n    add(\"Google Chrome\", path.join(pf, \"Google\", \"Chrome\", \"Application\", \"chrome.exe\"));\n    add(\"Google Chrome\", path.join(pf86, \"Google\", \"Chrome\", \"Application\", \"chrome.exe\"));\n    add(\"Google Chrome\", path.join(la, \"Google\", \"Chrome\", \"Application\", \"chrome.exe\"));\n    add(\"Microsoft Edge\", path.join(pf86, \"Microsoft\", \"Edge\", \"Application\", \"msedge.exe\"));\n    add(\"Microsoft Edge\", path.join(pf, \"Microsoft\", \"Edge\", \"Application\", \"msedge.exe\"));\n    add(\"Microsoft Edge\", path.join(la, \"Microsoft\", \"Edge\", \"Application\", \"msedge.exe\"));\n    add(\"Brave\", path.join(pf, \"BraveSoftware\", \"Brave-Browser\", \"Application\", \"brave.exe\"));\n    add(\"Vivaldi\", path.join(la, \"Vivaldi\", \"Application\", \"vivaldi.exe\"));\n  } else if (plat === \"darwin\") {\n    add(\"Google Chrome\", \"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\");\n    add(\"Microsoft Edge\", \"/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge\");\n    add(\"Chromium\", \"/Applications/Chromium.app/Contents/MacOS/Chromium\");\n    add(\"Brave\", \"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser\");\n    add(\"Vivaldi\", \"/Applications/Vivaldi.app/Contents/MacOS/Vivaldi\");\n  } else {\n    for (const [bin, label] of [\n      [\"google-chrome\", \"Google Chrome\"],\n      [\"google-chrome-stable\", \"Google Chrome\"],\n      [\"chromium\", \"Chromium\"],\n      [\"chromium-browser\", \"Chromium\"],\n      [\"microsoft-edge\", \"Microsoft Edge\"],\n      [\"brave-browser\", \"Brave\"],\n      [\"vivaldi-stable\", \"Vivaldi\"],\n    ]) {\n      try {\n        const out = execFileSync(\"which\", [bin], { encoding: \"utf8\", stdio: [\"ignore\", \"pipe\", \"ignore\"] }).trim();\n        add(label, out);\n      } catch {\n        /* ignore */\n      }\n    }\n  }\n  return found;\n}\n\n/** 在各个系统目录里找浏览器可执行文件。返回 [{name, path}]。 */\nconst BROWSER_EXES = (() => {\n  const win = [\n    [\"chrome.exe\", \"Google Chrome\"],\n    [\"msedge.exe\", \"Microsoft Edge\"],\n    [\"brave.exe\", \"Brave\"],\n    [\"vivaldi.exe\", \"Vivaldi\"],\n    [\"chromium.exe\", \"Chromium\"],\n  ];\n  const mac = [\n    [\"Google Chrome\", \"Google Chrome\"],\n    [\"Microsoft Edge\", \"Microsoft Edge\"],\n    [\"Brave Browser\", \"Brave\"],\n    [\"Vivaldi\", \"Vivaldi\"],\n    [\"Chromium\", \"Chromium\"],\n  ];\n  const linux = [\n    [\"google-chrome\", \"Google Chrome\"],\n    [\"google-chrome-stable\", \"Google Chrome\"],\n    [\"chromium\", \"Chromium\"],\n    [\"chromium-browser\", \"Chromium\"],\n    [\"microsoft-edge\", \"Microsoft Edge\"],\n    [\"brave-browser\", \"Brave\"],\n    [\"vivaldi-stable\", \"Vivaldi\"],\n  ];\n  const plat = process.platform;\n  return plat === \"win32\" ? win : plat === \"darwin\" ? mac : linux;\n})();\n\n/**\n * 在用户指定的目录里递归找浏览器可执行文件。\n * 深度上限 4：Chrome 的布局是 App/Application/chrome.exe，\n * 再深就只是在扫无关文件了。\n */\nfunction scanDirForBrowsers(dir, depth = 0, maxDepth = 4, out = []) {\n  if (depth > maxDepth) return out;\n  let entries;\n  try {\n    entries = fs.readdirSync(dir, { withFileTypes: true });\n  } catch {\n    return out;\n  }\n  for (const ent of entries) {\n    const full = path.join(dir, ent.name);\n    if (ent.isDirectory()) {\n      // 跳过体积巨大且绝不会有浏览器的目录，避免扫整块磁盘。\n      if (/^(node_modules|\\.git|Windows|System32|SysWOW64)$/i.test(ent.name)) continue;\n      scanDirForBrowsers(full, depth + 1, maxDepth, out);\n      continue;\n    }\n    const hit = BROWSER_EXES.find(([exe]) => exe.toLowerCase() === ent.name.toLowerCase());\n    if (hit) out.push({ name: hit[1], path: full });\n    // macOS 的浏览器是 .app 包，真正的可执行文件在 Contents/MacOS 下，\n    // 上面递归会自然走进去；这里再补一条直接命中 .app 的情况。\n    if (process.platform === \"darwin\" && ent.name.endsWith(\".app\")) {\n      const label = hit ? hit[1] : ent.name.replace(/\\.app$/, \"\");\n      const exe = path.join(full, \"Contents\", \"MacOS\", label);\n      if (exists(exe)) out.push({ name: label, path: exe });\n    }\n  }\n  return out;\n}\n\nfunction detectChrome(explicit, prefs) {\n  if (explicit && exists(explicit)) return explicit;\n  // 用户排过序的优先级列表优先：挑第一个还存在且是合法浏览器的\n  if (Array.isArray(prefs)) {\n    for (const p of prefs) {\n      if (typeof p === \"string\" && exists(p)) return p;\n    }\n  }\n  const list = detectBrowsers();\n  return list.length ? list[0].path : \"\";\n}\n\nasync function waitCdp(port, ms) {\n  const deadline = Date.now() + ms;\n  while (Date.now() < deadline) {\n    try {\n      const ver = await fetch(`http://127.0.0.1:${port}/json/version`).then((r) => r.json());\n      if (ver && ver.webSocketDebuggerUrl) return ver;\n    } catch {\n      /* retry */\n    }\n    await sleep(400);\n  }\n  return null;\n}\n\nasync function listPages(port) {\n  const list = await fetch(`http://127.0.0.1:${port}/json/list`).then((r) => r.json());\n  return Array.isArray(list) ? list : [];\n}\n\nasync function main() {\n  const args = parseArgs(process.argv);\n\n  // 列出本机可用浏览器（设置页用来展示与排序），不需要 profile/status\n  if (args.listBrowsers) {\n    process.stdout.write(JSON.stringify({ ok: true, browsers: detectBrowsers() }) + \"\\n\");\n    process.exit(0);\n  }\n\n  // 在用户选的目录里找浏览器（对应设置页「选择文件夹」）\n  if (args.scanDirs.length) {\n    const found = [];\n    const seen = new Set();\n    for (const d of args.scanDirs) {\n      for (const b of scanDirForBrowsers(d)) {\n        const key = b.path.toLowerCase();\n        if (seen.has(key)) continue;\n        seen.add(key);\n        found.push(b);\n      }\n    }\n    process.stdout.write(JSON.stringify({ ok: true, browsers: found }) + \"\\n\");\n    process.exit(0);\n  }\n\n  // 退出登录：把整份浏览器 profile 删掉。只删 auth 键不够——Chrome 的\n  // Cookies 库还在里面，下次登录 readAuth() 会直接从残留 cookie 里取回\n  // 登录态，用户会看到「已退出」但实际从未退出。\n  if (args.clean) {\n    if (!args.profile) {\n      process.stdout.write(JSON.stringify({ ok: false, message: \"缺少 --profile\" }) + \"\\n\");\n      process.exit(2);\n    }\n    let removed = false;\n    try {\n      if (fs.existsSync(args.profile)) {\n        fs.rmSync(args.profile, { recursive: true, force: true });\n        removed = true;\n      }\n    } catch (err) {\n      const msg = err && err.message ? err.message : String(err);\n      process.stdout.write(JSON.stringify({ ok: false, message: \"删除 profile 失败：\" + msg }) + \"\\n\");\n      process.exit(1);\n    }\n    process.stdout.write(JSON.stringify({ ok: true, removed }) + \"\\n\");\n    process.exit(0);\n  }\n\n  if (!args.profile || !args.status) {\n    writeStatus(args.status || path.join(os.tmpdir(), \"lc-login-status.json\"), {\n      phase: \"error\",\n      ok: false,\n      message: \"缺少 --profile 或 --status\",\n    });\n    process.exit(2);\n  }\n\n  const chrome = detectChrome(args.chrome, args.prefer);\n  if (!chrome) {\n    writeStatus(args.status, {\n      phase: \"error\",\n      ok: false,\n      message: \"未找到 Chrome / Edge。请在设置里填写浏览器路径。\",\n    });\n    process.exit(3);\n  }\n\n  fs.mkdirSync(args.profile, { recursive: true });\n\n  let proc = null;\n  let exitInfo = null;\n\n  const probeExisting = async () => {\n    const ver = await waitCdp(args.port, 1200);\n    if (!ver) return null;\n    const pages = await listPages(args.port).catch(() => []);\n    return pages.find((t) => t.type === \"page\" && t.webSocketDebuggerUrl) || null;\n  };\n\n  // 上次脚本异常退出可能留下一个还开着调试端口的浏览器。它的 profile 会锁住，\n  // 直接起新的会失败，所以先把它关掉。注意：这里关的是「我们自己那个 profile 起的」，\n  // 因为调试端口是我们独占的。\n  const stale = await probeExisting();\n  if (stale) {\n    try {\n      const ws0 = new MiniWS(stale.webSocketDebuggerUrl);\n      await ws0.connect();\n      await new Promise((resolve) => {\n        ws0.send(JSON.stringify({ id: 1, method: \"Browser.close\" }));\n        setTimeout(resolve, 1500);\n      });\n      ws0.close();\n    } catch {\n      /* 关不掉就继续，起新的会自己报冲突 */\n    }\n    await sleep(800);\n  }\n\n  writeStatus(args.status, { phase: \"starting\", message: \"正在启动浏览器…\" });\n  proc = spawn(\n    chrome,\n    [\n      `--remote-debugging-port=${args.port}`,\n      `--user-data-dir=${args.profile}`,\n      \"--no-first-run\",\n      \"--no-default-browser-check\",\n      \"--disable-extensions\",\n      \"--window-size=1100,800\",\n      \"https://leetcode.cn/accounts/login/\",\n    ],\n    { detached: true, stdio: \"ignore\" },\n  );\n  // 浏览器启动即退出（profile 被占用、可执行文件损坏）时，不能干等超时后报\n  // 「登录超时」——用户完全看不出真实原因。留住退出信息供后面判定与报错。\n  proc.on(\"exit\", (code, signal) => {\n    exitInfo = { code, signal };\n  });\n  proc.on(\"error\", (err) => {\n    exitInfo = { code: null, signal: null, message: err && err.message ? err.message : String(err) };\n  });\n  proc.unref();\n\n  const ver = await waitCdp(args.port, 30000);\n  if (!ver) {\n    writeStatus(args.status, {\n      phase: \"error\",\n      ok: false,\n      message: exitInfo\n        ? `浏览器启动失败（退出码 ${exitInfo.code}${exitInfo.message ? \"：\" + exitInfo.message : \"\"}）`\n        : \"浏览器调试端口未就绪\",\n    });\n    process.exit(4);\n  }\n\n  let page = await probeExisting();\n  if (!page) {\n    await sleep(1000);\n    page = await probeExisting();\n  }\n  if (!page) {\n    writeStatus(args.status, { phase: \"error\", ok: false, message: \"找不到浏览器页面目标\" });\n    process.exit(5);\n  }\n\n  const ws = new MiniWS(page.webSocketDebuggerUrl);\n  await ws.connect();\n\n  let id = 0;\n  const pending = new Map();\n  ws.onMessage((t) => {\n    let d;\n    try {\n      d = JSON.parse(t);\n    } catch {\n      return;\n    }\n    if (d && pending.has(d.id)) {\n      pending.get(d.id)(d);\n      pending.delete(d.id);\n    }\n  });\n  const send = (method, params = {}) =>\n    new Promise((resolve, reject) => {\n      const mid = ++id;\n      const timer = setTimeout(() => {\n        pending.delete(mid);\n        reject(new Error(\"CDP timeout: \" + method));\n      }, 15000);\n      pending.set(mid, (d) => {\n        clearTimeout(timer);\n        resolve(d);\n      });\n      ws.send(JSON.stringify({ id: mid, method, params }));\n    });\n\n  await send(\"Network.enable\");\n\n  const readAuth = async () => {\n    const r = await send(\"Network.getCookies\", { urls: [\"https://leetcode.cn\"] });\n    const cookies = (r && r.result && r.result.cookies) || [];\n    const session = cookies.find((c) => c.name === \"LEETCODE_SESSION\");\n    const csrf = cookies.find((c) => c.name === \"csrftoken\");\n    if (!session || !session.value) return null;\n    // 这个 header 只用于本次的自检请求，不写进状态文件。\n    const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join(\"; \");\n    const gql = await fetch(\"https://leetcode.cn/graphql/\", {\n      method: \"POST\",\n      headers: {\n        \"Content-Type\": \"application/json\",\n        Cookie: cookieHeader,\n        Referer: \"https://leetcode.cn/\",\n        \"User-Agent\":\n          \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\",\n      },\n      body: JSON.stringify({ query: \"query{userStatus{isSignedIn username}}\" }),\n    }).then((res) => res.json());\n    const st = gql && gql.data && gql.data.userStatus;\n    if (st && st.isSignedIn) {\n      // 不返回完整 cookieHeader：它会被写进 login-status.json 落盘，而那个文件\n      // 只是「子进程 → 插件」的中转。里面除了 session/csrf 还有一堆域内 cookie，\n      // 插件侧本来就能用 buildCookieHeader(session, csrf) 自己拼，没必要过磁盘。\n      return {\n        username: st.username || \"\",\n        session: session.value,\n        csrf: csrf ? csrf.value : \"\",\n      };\n    }\n    return null;\n  };\n\n  // profile 里已有登录态：直接取 cookie，关掉浏览器。\n  const existing = await readAuth();\n  if (existing) {\n    writeStatus(args.status, { phase: \"done\", ok: true, ...existing });\n    ws.close();\n    if (proc) {\n      try {\n        process.kill(proc.pid);\n      } catch {\n        /* ignore */\n      }\n    }\n    process.stdout.write(JSON.stringify({ ok: true, username: existing.username }) + \"\\n\");\n    process.exit(0);\n  }\n\n  writeStatus(args.status, {\n    phase: \"waiting\",\n    message: \"请在打开的浏览器中完成力扣登录（含滑块）\",\n  });\n\n  const deadline = Date.now() + args.timeout;\n  // 刚启动时 CDP 可能只有 service_worker、或暂时一个 page 都没有；浏览器开窗本身也要时间。\n  // 所以「探测不到 page」必须连续多次才算用户关窗，不能一次就判取消。\n  const MISS_LIMIT = 5;\n  let missStreak = 0;\n  let lastAlive = null;\n  while (Date.now() < deadline) {\n    await sleep(2500);\n    // 先看浏览器进程：真的挂了和用户关窗是两回事，报错必须分开。\n    if (exitInfo && exitInfo.code !== null && exitInfo.code !== 0) {\n      writeStatus(args.status, {\n        phase: \"error\",\n        ok: false,\n        message: `浏览器已退出（退出码 ${exitInfo.code}）`,\n      });\n      ws.close();\n      process.exit(6);\n    }\n    try {\n      const live = await listPages(args.port);\n      if (live.some((t) => t.type === \"page\")) {\n        missStreak = 0;\n        lastAlive = \"page\";\n      } else {\n        missStreak += 1;\n        lastAlive = \"no-page\";\n      }\n    } catch {\n      // 端口连不上：可能是浏览器正在退出，也可能是临时抖动。同样给宽限。\n      missStreak += 1;\n      lastAlive = \"unreachable\";\n    }\n    if (missStreak >= MISS_LIMIT) {\n      if (lastAlive === \"unreachable\" && exitInfo) {\n        writeStatus(args.status, {\n          phase: \"error\",\n          ok: false,\n          message: `浏览器已退出（退出码 ${exitInfo.code}）`,\n        });\n      } else {\n        writeStatus(args.status, { phase: \"cancelled\", ok: false, message: \"登录已取消（浏览器已关闭）\" });\n      }\n      ws.close();\n      process.exit(1);\n    }\n    try {\n      const auth = await readAuth();\n      if (auth) {\n        // 登录成功：cookie 交给插件保存，浏览器立刻关掉。\n        // 留着窗口只会让用户每次都要手动关，没有任何收益。\n        writeStatus(args.status, { phase: \"done\", ok: true, ...auth });\n        ws.close();\n        if (proc) {\n          try {\n            process.kill(proc.pid);\n          } catch {\n            /* ignore */\n          }\n        }\n        process.stdout.write(JSON.stringify({ ok: true, username: auth.username }) + \"\\n\");\n        process.exit(0);\n      }\n    } catch {\n      /* 网络抖动，继续等 */\n    }\n  }\n\n  ws.close();\n  if (proc) {\n    try {\n      process.kill(proc.pid);\n    } catch {\n      /* ignore */\n    }\n  }\n  writeStatus(args.status, { phase: \"error\", ok: false, message: \"登录超时，请重试\" });\n  process.exit(1);\n}\n\nmain().catch((err) => {\n  const msg = err && err.message ? err.message : String(err);\n  try {\n    const args = parseArgs(process.argv);\n    writeStatus(args.status, { phase: \"error\", ok: false, message: msg });\n  } catch {\n    /* ignore */\n  }\n  process.stderr.write(msg + \"\\n\");\n  process.exit(1);\n});\n";
 
 const PLUGIN_ID = "leetcode";
 const GQL_URL = "https://leetcode.cn/graphql/";
@@ -4268,6 +4270,13 @@ const DEFAULT_CDP_PORT = 9411;
 let appCtx = null;
 let activateSeq = 0;
 let fetchSeq = 0;
+/**
+ * 题面/计划详情的代际号。两者都写「当前正在看什么」那组键
+ * （question / questionSlug / planDetail / planSlug），而网络是乱序的：
+ * 快速点 A 再点 B，B 先回、A 后回时，页面会显示 A 的题面配 B 的链接，
+ * 判题请求的 slug 与 questionId 也会来自两道不同的题。
+ */
+let detailSeq = 0;
 let solveSeq = 0;
 let judgeSeq = 0;
 let loginPollTimer = null;
@@ -4455,6 +4464,18 @@ async function readDocText(ctx, rel) {
     return r && typeof r.content === "string" ? r.content : "";
   } catch {
     return "";
+  }
+}
+
+/** 删掉一个中转文件（读完就删，别把凭据留在磁盘上）。失败无妨。 */
+async function removeDoc(ctx, rel) {
+  const ds = ctx && ctx.documentStorage;
+  if (!ds || typeof ds.remove !== "function") return;
+  try {
+    const doc = await ds.readText(rel);
+    if (doc && doc.version) await ds.remove(rel, doc.version);
+  } catch {
+    /* ignore */
   }
 }
 
@@ -4705,10 +4726,14 @@ function stopLoginPoll() {
 }
 
 async function applyAuth(ctx, auth) {
+  const session = auth.session || "";
+  const csrf = auth.csrf || "";
+  // 只派生 session + csrf 两个 cookie。完整 cookieHeader 里是 leetcode.cn 域下
+  // 的全部 cookie，请求侧用不到，存下来只是把凭据面放大。
   const next = {
-    session: auth.session || "",
-    csrf: auth.csrf || "",
-    cookieHeader: auth.cookieHeader || buildCookieHeader(auth),
+    session,
+    csrf,
+    cookieHeader: buildCookieHeader({ session, csrf }),
     username: auth.username || "",
   };
   set({
@@ -4849,6 +4874,7 @@ async function loadPlans(ctx) {
 async function loadPlanDetail(ctx, planSlug, opts) {
   const slug = String(planSlug || "").trim();
   if (!slug) return;
+  const mySeq = ++detailSeq;
   // 保持视图时完全不碰 planLoading / planDetail / view：
   //   - planDetail 置空会让题目页的面包屑和题目列表消失；
   //   - planLoading 置真会让计划页闪一下「加载中」，而用户根本不在那儿。
@@ -4857,6 +4883,7 @@ async function loadPlanDetail(ctx, planSlug, opts) {
   if (!keepView) set({ planLoading: true, planSlug: slug, planDetail: null, error: "", view: "plan" });
   try {
     const parsed = await gql(buildPlanDetailBody(slug));
+    if (mySeq !== detailSeq) return;
     if (!parsed.ok) {
       set(Object.assign({ error: parsed.message, errorKind: parsed.kind }, keepView ? null : { planLoading: false }));
       return;
@@ -4873,6 +4900,7 @@ async function loadPlanDetail(ctx, planSlug, opts) {
     }
     set(Object.assign({ planDetail: detail }, keepView ? null : { planLoading: false }));
   } catch (error) {
+    if (mySeq !== detailSeq) return;
     set(Object.assign({ error: messageOf(error), errorKind: "net" }, keepView ? null : { planLoading: false }));
   }
 }
@@ -4880,6 +4908,15 @@ async function loadPlanDetail(ctx, planSlug, opts) {
 async function loadQuestion(ctx, titleSlug) {
   const slug = String(titleSlug || "").trim();
   if (!slug) return;
+  // 切题就把在途的两条流水线作废。不做的话：旧题的判题结果会画进新题的判题面板
+  // （runJudge 的 mySeq 守卫判不过），旧题的 AI 题解会一行行写进新题的解题区，
+  // 而新题因为 solving 还是 true 连「解题」按钮都点不了。dispose 里就是这么作废的。
+  cancelJudge();
+  cancelSolve(ctx);
+  // 题面链路的代际号。快速点 A 再点 B 时网络会乱序：B 先回、A 后回，
+  // A 的题面会覆盖 B 的，而 questionSlug 已经是 B —— 页面显示 A 的题、
+  // 官方链接指向 B、判题请求里 slug 与 questionId 来自两道不同的题。
+  const mySeq = ++detailSeq;
   const lang = store.snap.settings.defaultLang || "python3";
   set({
     questionLoading: true,
@@ -4898,6 +4935,7 @@ async function loadQuestion(ctx, titleSlug) {
   });
   try {
     const parsed = await gql(buildQuestionBody(slug));
+    if (mySeq !== detailSeq) return;
     if (!parsed.ok) {
       set({ questionLoading: false, error: parsed.message, errorKind: parsed.kind });
       return;
@@ -4926,6 +4964,7 @@ async function loadQuestion(ctx, titleSlug) {
       judgeRunning: false,
     });
   } catch (error) {
+    if (mySeq !== detailSeq) return;
     set({ questionLoading: false, error: messageOf(error), errorKind: "net" });
   }
 }
@@ -4991,6 +5030,9 @@ async function loadBrowsers(ctx) {
     const list = parsed && Array.isArray(parsed.browsers) ? parsed.browsers : [];
     set({ browsers: list, browsersLoaded: true });
   } catch {
+    // 旧一代探测失败时不能把新实例标成「已探测过、没有浏览器」：
+    // browsersLoaded 一旦置真就会挡住再次探测，用户只能手动静默等到重扫。
+    if (mySeq !== activateSeq) return;
     set({ browsers: [], browsersLoaded: true });
   }
 }
@@ -5102,6 +5144,8 @@ async function startLogin(ctx) {
             set({ loginPhase: "error", loginMessage: "登录结果缺少 session" });
             return;
           }
+          // 凭据已经进内存与 storage：这个中转文件没有留着的理由。
+          await removeDoc(ctx, "login-status.json");
           await applyAuth(ctx, auth);
           set({
             loginPhase: "done",
@@ -5115,6 +5159,8 @@ async function startLogin(ctx) {
           return;
         }
         const msg = (st && st.message) || (phase === "cancelled" ? "登录已取消" : "登录失败");
+        // 失败/取消也把中转文件清掉：里面可能已经写过半截 session。
+        await removeDoc(ctx, "login-status.json");
         set({ loginPhase: phase || "error", loginMessage: msg });
         showToast(msg, "err");
       })();
@@ -5133,6 +5179,27 @@ async function logout(ctx) {
     await ctx.bridge.invoke("plugin_exec_kill", {});
   } catch {
     /* ignore */
+  }
+  // 中转文件里是登录凭据（session/csrf），读它的轮询可能已经停了，
+  // 不能指望别人来删。
+  await removeDoc(ctx, "login-status.json");
+  // 浏览器 profile 里是 Chrome 的 Cookies 库。不删的话下次登录
+  // readAuth() 会直接从残留 cookie 里取回登录态——「退出」是假的。
+  try {
+    const root = await pluginDataDir(ctx);
+    if (root) {
+      await withTimeout(
+        ctx.bridge.invoke("plugin_exec_run", {
+          bin: "node",
+          args: [joinPath(root, "scripts", "login.mjs"), "--clean", "--profile", joinPath(root, "browser-profile")],
+          timeoutMs: 15000,
+        }),
+        20000,
+        "clean profile",
+      );
+    }
+  } catch {
+    /* 删不掉也不能挡住退出：auth 已经从内存与 storage 清掉了 */
   }
   await clearAuth(ctx, { clearData: true });
   set({ ongoing: [], history: [], planDetail: null, question: null, view: "plans" });
@@ -5355,7 +5422,29 @@ async function startSolve(ctx) {
     }
 
     if (seq !== solveSeq || session.cancelled) {
-      cancelSolve(ctx);
+      // **只清理这一轮自己**，不能调 cancelSolve()：那会 `solveSeq += 1`、
+      // 把模块级的 activeSolve 置空并 set({solving:false})。迟到的是旧轮次时，
+      // 被打断的恰好是用户刚启动的新一轮（「停止 → 立刻再解题」就能复现）。
+      session.settled = true;
+      session.cancelled = true;
+      if (session.timer) clearTimeout(session.timer);
+      if (session.off) {
+        try {
+          session.off();
+        } catch {
+          /* ignore */
+        }
+      }
+      if (activeSolve === session) activeSolve = null;
+      // start 已经真的跑起来了：宿主那侧的那一轮还在烧 token，得让它停。
+      const runId = (started && started.runId) || session.runId || "";
+      if (runId && ctx.agent && typeof ctx.agent.interrupt === "function") {
+        try {
+          ctx.agent.interrupt(runId);
+        } catch {
+          /* ignore */
+        }
+      }
       return;
     }
     session.runId = started && started.runId ? started.runId : "";
@@ -6552,7 +6641,22 @@ function CodeEditor(props) {
    */
   const pending = R.useRef(null);
   const apply = (nextText, start, end) => {
-    pending.current = caretRange(start, end);
+    // 文本没变就别记 pending。受控 textarea 的父组件不会因此重渲染，
+    // 下面那个 effect 也就不执行——pending 会一直留着，等用户敲下一个
+    // 字符时才被触发，把光标强行拉回这里。典型触发：空行上按 Tab
+    // （indentSelection 不给空行加缩进）、无缩进行按 Shift+Tab。
+    if (nextText !== value) {
+      pending.current = caretRange(start, end);
+    } else {
+      // 文本没变但光标该动（例如 Tab 在空行上），同步设一次就够了：
+      // 没有渲染在途，不会被冲掉。
+      const el = taRef.current;
+      if (el) {
+        el.setSelectionRange(start, end);
+        updateActiveLine(el);
+      }
+      return;
+    }
     if (typeof tp.onChange === "function") tp.onChange({ target: { value: nextText } });
   };
   R.useEffect(() => {
@@ -6567,6 +6671,10 @@ function CodeEditor(props) {
   const onKeyDown = (ev) => {
     const el = ev.target;
     if (!el || el !== taRef.current) return;
+    // 中文输入法还在组字时，Enter / Tab / 括号这些键是「上屏」「选候选」，
+    // 不是编辑动作。误当换行会凭空多插一行缩进，误当括号配对会吃掉候选。
+    // 宿主的要在 Chromium 上派发合成期 keydown，所以这一条必须前置。
+    if (ev.isComposing || ev.keyCode === 229) return;
     const text = String(el.value || "");
     const start = el.selectionStart;
     const end = el.selectionEnd;
@@ -7976,14 +8084,19 @@ export default function activate(ctx) {
 
   const cssDisposer = ctx.theme.injectCss(CSS);
 
-  ctx.ui.registerCommand({
+  // 所有注册都存下返回的 disposer：重复 activate / 卸载时逐个撤销。
+  // 四个插件（worklog / workspace-config / slash-palette / cli-install-audit）
+  // 一直是这么写的；这俩入口漏了之后，二次激活会在设置侧栏出现重复入口。
+  const uiDisposers = [];
+
+  uiDisposers.push(ctx.ui.registerCommand({
     key: "open",
     title: () => "力扣：打开学习计划",
     keywords: () => ["leetcode", "力扣", "学习计划", "刷题"],
     run: () => ctx.ui.openCenterTab("main"),
-  });
+  }));
 
-  ctx.ui.registerCommand({
+  uiDisposers.push(ctx.ui.registerCommand({
     key: "login",
     title: () => "力扣：登录账号",
     keywords: () => ["leetcode", "登录", "login"],
@@ -7991,17 +8104,17 @@ export default function activate(ctx) {
       ctx.ui.openSettings("main");
       void startLogin(ctx);
     },
-  });
+  }));
 
-  ctx.ui.registerCenterTab({
+  uiDisposers.push(ctx.ui.registerCenterTab({
     key: "main",
     title: () => "力扣",
     icon: Icon,
     component: MainTab,
-  });
+  }));
 
   // 没有侧栏入口时用户根本找不到刷题页——只有命令面板能打开，等于藏起来了。
-  ctx.ui.registerSidebarNav({
+  uiDisposers.push(ctx.ui.registerSidebarNav({
     key: "main",
     label: () => "力扣学习计划",
     icon: Icon,
@@ -8014,25 +8127,29 @@ export default function activate(ctx) {
       return todo > 0 ? String(todo) : null;
     },
     onOpen: () => ctx.ui.openCenterTab("main"),
-  });
+  }));
 
-  ctx.ui.registerSettingsSection({
+  uiDisposers.push(ctx.ui.registerSettingsSection({
     key: "main",
     label: () => "力扣学习计划",
     icon: Icon,
     component: SettingsSection,
-  });
+  }));
 
   void (async () => {
     try {
       const savedAuth = await ctx.storage.get("auth");
       if (mySeq !== activateSeq) return;
       if (isAuthShape(savedAuth)) {
+        // 旧版本可能存过完整 cookieHeader：这里改成按 session + csrf 重新派生，
+        // 存进 store 的就不再是整份域内 cookie。
+        const session = savedAuth.session;
+        const csrf = savedAuth.csrf || "";
         set({
           auth: {
-            session: savedAuth.session,
-            csrf: savedAuth.csrf || "",
-            cookieHeader: savedAuth.cookieHeader || buildCookieHeader(savedAuth),
+            session,
+            csrf,
+            cookieHeader: buildCookieHeader({ session, csrf }),
             username: savedAuth.username || "",
           },
           signedIn: true,
@@ -8060,10 +8177,18 @@ export default function activate(ctx) {
   return () => {
     activateSeq += 1;
     fetchSeq += 1;
+    detailSeq += 1;
     solveSeq += 1;
     stopLoginPoll();
     if (toastTimer) clearTimeout(toastTimer);
     cancelSolve(ctx);
+    for (const d of uiDisposers) {
+      try {
+        if (typeof d === "function") d();
+      } catch {
+        /* ignore */
+      }
+    }
     try {
       cssDisposer();
     } catch {

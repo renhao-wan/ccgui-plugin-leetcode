@@ -7,6 +7,7 @@
  *   node login.mjs --profile <dir> --status <file> [--port 9411] [--chrome <path>] [--timeout 300000]
  *   node login.mjs --list-browsers                    列出本机检测到的浏览器
  *   node login.mjs --scan-dir <dir> [<dir>...]        在给定目录里找浏览器可执行文件
+ *   node login.mjs --clean --profile <dir>            删掉登录用的浏览器 profile（退出登录）
  *
  * 状态文件 JSON：
  *   { phase: "starting"|"waiting"|"done"|"error"|"cancelled", ... }
@@ -27,6 +28,7 @@ function parseArgs(argv) {
     prefer: [],
     listBrowsers: false,
     scanDirs: [],
+    clean: false,
   };
   for (let i = 2; i < argv.length; i += 1) {
     const a = argv[i];
@@ -52,6 +54,8 @@ function parseArgs(argv) {
       i += 1;
     } else if (a === "--list-browsers") {
       out.listBrowsers = true;
+    } else if (a === "--clean") {
+      out.clean = true;
     } else if (a === "--scan-dir") {
       // 后面可以跟多个目录，直到下一个 -- 开头为止
       let j = i + 1;
@@ -276,6 +280,29 @@ async function main() {
     process.exit(0);
   }
 
+  // 退出登录：把整份浏览器 profile 删掉。只删 auth 键不够——Chrome 的
+  // Cookies 库还在里面，下次登录 readAuth() 会直接从残留 cookie 里取回
+  // 登录态，用户会看到「已退出」但实际从未退出。
+  if (args.clean) {
+    if (!args.profile) {
+      process.stdout.write(JSON.stringify({ ok: false, message: "缺少 --profile" }) + "\n");
+      process.exit(2);
+    }
+    let removed = false;
+    try {
+      if (fs.existsSync(args.profile)) {
+        fs.rmSync(args.profile, { recursive: true, force: true });
+        removed = true;
+      }
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      process.stdout.write(JSON.stringify({ ok: false, message: "删除 profile 失败：" + msg }) + "\n");
+      process.exit(1);
+    }
+    process.stdout.write(JSON.stringify({ ok: true, removed }) + "\n");
+    process.exit(0);
+  }
+
   if (!args.profile || !args.status) {
     writeStatus(args.status || path.join(os.tmpdir(), "lc-login-status.json"), {
       phase: "error",
@@ -411,6 +438,7 @@ async function main() {
     const session = cookies.find((c) => c.name === "LEETCODE_SESSION");
     const csrf = cookies.find((c) => c.name === "csrftoken");
     if (!session || !session.value) return null;
+    // 这个 header 只用于本次的自检请求，不写进状态文件。
     const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join("; ");
     const gql = await fetch("https://leetcode.cn/graphql/", {
       method: "POST",
@@ -425,11 +453,13 @@ async function main() {
     }).then((res) => res.json());
     const st = gql && gql.data && gql.data.userStatus;
     if (st && st.isSignedIn) {
+      // 不返回完整 cookieHeader：它会被写进 login-status.json 落盘，而那个文件
+      // 只是「子进程 → 插件」的中转。里面除了 session/csrf 还有一堆域内 cookie，
+      // 插件侧本来就能用 buildCookieHeader(session, csrf) 自己拼，没必要过磁盘。
       return {
         username: st.username || "",
         session: session.value,
         csrf: csrf ? csrf.value : "",
-        cookieHeader,
       };
     }
     return null;

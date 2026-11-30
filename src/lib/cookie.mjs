@@ -19,13 +19,14 @@ export function extractCsrf(header) {
 }
 
 /**
- * 用 session + csrf 拼请求 Cookie 头。已有完整 header 时优先原样返回。
+ * 用 session + csrf 拼请求 Cookie 头。
+ *
+ * 刻意**不**优先返回 `auth.cookieHeader`：那是旧版本落盘的完整域内 cookie
+ * （含埋点、A/B 分桶等与力扣接口无关的键）。存与传都只留这两个，请求头
+ * 一样能通过校验。旧数据靠这条函数自然收敛掉。
  */
 export function buildCookieHeader(auth) {
   if (!auth || typeof auth !== "object") return "";
-  if (auth.cookieHeader && String(auth.cookieHeader).includes("LEETCODE_SESSION=")) {
-    return String(auth.cookieHeader);
-  }
   const parts = [];
   if (auth.session) parts.push("LEETCODE_SESSION=" + auth.session);
   if (auth.csrf) parts.push("csrftoken=" + auth.csrf);
@@ -39,7 +40,8 @@ export function authFromStatus(status) {
   return {
     session,
     csrf: String(status.csrf || "").trim(),
-    cookieHeader: String(status.cookieHeader || "").trim() || buildCookieHeader({ session, csrf: status.csrf }),
+    // 状态文件里可能还有旧脚本写的 cookieHeader：忽略它，只认这两个字段。
+    cookieHeader: buildCookieHeader({ session, csrf: status.csrf }),
     username: String(status.username || "").trim(),
   };
 }

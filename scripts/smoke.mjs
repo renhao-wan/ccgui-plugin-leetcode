@@ -848,6 +848,47 @@ async function run() {
     assert.match(body, /acceptCompletion\(cur\.index\)/, "Tab/Enter 应接受 cur.index，写死索引会忽略方向键");
     // 点选候选项要传被点的那个下标，不能统一用高亮项
     assert.match(body, /acceptCompletion\(i\)/, "点选候选项没按下标接受");
+    // 中文输入法组字时，Enter/Tab/括号 是「上屏」「选候选」，不是编辑动作。
+    // 宿主的 WebView 在 Chromium 上会派发合成期 keydown：不拦的话写中文注释
+    // 按回车会凭空多一行缩进，按括号会吃掉候选。单测与截图都测不到。
+    const kd = body.slice(body.indexOf("const onKeyDown ="), body.indexOf("const onKeyDown =") + 500);
+    assert.match(kd, /if \(ev\.isComposing \|\| ev\.keyCode === 229\) return/, "编辑器按键处理没拦输入法合成期事件");
+    // apply() 记下的 pending 只能由「值真的变了」的渲染来消费。文本没变时必须
+    // 不记——否则空行上按 Tab 之后，下一次普通输入会把光标强行拉回旧位置（丢字）。
+    const applyBody = body.slice(body.indexOf("const apply ="), body.indexOf("R.useEffect(() => {\n    const target = pending.current"));
+    assert.match(
+      applyBody,
+      /if \(nextText !== value\) \{\s*pending\.current = caretRange/,
+      "apply() 在文本没变时也记了 pending：空行按 Tab 后下一次输入光标会被拉回",
+    );
+    // start 迟到 resolve 时只能清理自己那一轮。调全局 cancelSolve() 会
+    // solveSeq+1、置空 activeSolve 并 set({solving:false})——「停掉 → 立刻
+    // 再解题」时被打断的恰好是刚启动的新一轮。
+    const solveStart = head.indexOf("async function startSolve");
+    const solveBody = head.slice(solveStart, head.indexOf("async function saveSolutionFile", solveStart));
+    const lateAt = solveBody.indexOf("if (seq !== solveSeq || session.cancelled)");
+    assert.ok(lateAt > 0, "找不到 startSolve 的迟到分支");
+    const lateBranch = solveBody.slice(lateAt, lateAt + 400);
+    assert.ok(
+      !/cancelSolve\(ctx\)/.test(lateBranch),
+      "startSolve 迟到分支调了全局 cancelSolve：会打断刚启动的新一轮",
+    );
+    assert.match(lateBranch, /session\.settled = true;/, "startSolve 迟到分支没有清理自己那一轮");
+    // 题面/计划详情两条链路共用 detailSeq。没有它，快速点 A 再点 B 时
+    // 网络的乱序回包会让页面显示 A 的题面配 B 的链接，判题请求里
+    // slug 与 questionId 来自两道不同的题。
+    assert.match(head, /let detailSeq = 0;/, "没有 detailSeq：题面与 slug 会错位");
+    assert.match(
+      head,
+      /async function loadQuestion[\s\S]{0,900}?const mySeq = \+\+detailSeq;[\s\S]{0,900}?if \(mySeq !== detailSeq\) return;/,
+      "loadQuestion 没有代际守卫：乱序回包会覆盖当前题面",
+    );
+    assert.match(
+      head,
+      /async function loadPlanDetail[\s\S]{0,600}?const mySeq = \+\+detailSeq;[\s\S]{0,600}?if \(mySeq !== detailSeq\) return;/,
+      "loadPlanDetail 没有代际守卫",
+    );
+    assert.match(head, /detailSeq \+= 1;/, "dispose 没有作废在途的题面请求");
 
     const code = (await boot({ signedIn: true })).ctx.__css;
     const css = code.replace(/\/\*[\s\S]*?\*\//g, "");
@@ -1004,11 +1045,39 @@ async function run() {
         /if\s*\(next\s*&&\s*snap\[other\]\)\s*\{\s*set\(\{\s*\[key\]:\s*true,\s*\[other\]:\s*false\s*\}\)/,
         "两栏折叠必须互斥：折这一栏时要显式把另一栏置 false",
       );
+      assert.match(
+        head,
+        /function loadBrowsers[\s\S]{0,1400}?catch \{\s*(?:\/\/[^\n]*\n\s*)*if \(mySeq !== activateSeq\) return;\s*set\(\{ browsers: \[\], browsersLoaded: true \}\)/,
+        "loadBrowsers 的 catch 绕过 activateSeq：旧探测失败会把新实例标成「已探测、无浏览器」",
+      );
+      // 所有 register* 的返回值都要存下来并在卸载时调用。另外四个插件一直
+      // 是这么写的；这里漏了的话，重复 activate 会在设置侧栏出现重复入口。
+      assert.match(head, /const uiDisposers = \[\];/, "没有收集 register* 的 disposer");
+      const regs = head.match(/ctx\.ui\.register(?:Command|CenterTab|SidebarNav|SettingsSection)\(/g) || [];
+      const pushed = head.match(/uiDisposers\.push\(ctx\.ui\.register/g) || [];
+      assert.equal(
+        pushed.length,
+        regs.length,
+        "有 register* 没把返回值推进 uiDisposers：" + regs.length + " 次注册、" + pushed.length + " 次收集",
+      );
+      assert.match(
+        head,
+        /for \(const d of uiDisposers\) \{[\s\S]{0,200}?typeof d === "function"[\s\S]{0,200}?d\(\);/,
+        "卸载时没有逐个调用 register* 的 disposer",
+      );
       // 换题复位：不复位的话上一题折了代码栏，下一题一进来就是半个页面。
       assert.match(
         head,
         /function loadQuestion[\s\S]{0,1400}?descCollapsed:\s*false,\s*codeCollapsed:\s*false/,
         "换题时必须把两栏折叠态复位",
+      );
+      // 切题必须作废在途的判题与 AI 解题。漏了这条，旧题的判题结果会画进
+      // 新题的判题面板、旧题的题解会一行行写进新题，而新题因为 solving 仍是
+      // true 连「解题」按钮都点不了——只在人连续切题时才暴露，单测测不到。
+      assert.match(
+        head,
+        /function loadQuestion[\s\S]{0,400}?cancelJudge\(\);\s*cancelSolve\(ctx\);/,
+        "切题时必须作废在途的判题与 AI 解题（cancelJudge + cancelSolve）",
       );
       // 官网原题链接：题解/测试用例只在官网有，插件里必须给出入口。
       assert.match(
