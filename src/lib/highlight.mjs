@@ -236,10 +236,136 @@ const LANGS = {
       "index", "inner", "insert", "into", "is", "join", "left", "like", "limit", "not", "null",
       "on", "or", "order", "outer", "primary", "references", "right", "select", "set", "table",
       "then", "union", "unique", "update", "values", "view", "when", "where", "with",
+      // PostgreSQL 及其余方言的公共部分
+      "offset", "fetch", "returning", "conflict", "lateral", "window", "over", "partition",
+      "recursive", "materialized", "extension", "tablespace", "sequence", "trigger", "function",
+      "procedure", "declare", "begin", "commit", "rollback", "transaction", "grant", "revoke",
+      "cascade", "restrict", "if", "elseif", "loop", "while", "for", "foreach", "return",
     ],
     literals: ["true", "false", "null"],
-    builtins: ["count", "sum", "avg", "max", "min", "coalesce", "cast", "round"],
+    builtins: [
+      "count", "sum", "avg", "max", "min", "coalesce", "cast", "round", "nullif", "greatest",
+      "least", "now", "date_trunc", "extract", "to_char", "to_date", "string_agg", "array_agg",
+      "row_number", "rank", "dense_rank", "lag", "lead", "json_agg", "jsonb_agg", "unnest",
+    ],
     caseInsensitive: true,
+  },
+  dart: {
+    line: ["//"],
+    block: ["/*", "*/"],
+    strings: ['"""', "'''", '"', "'"],
+    keywords: [
+      "abstract", "as", "assert", "async", "await", "break", "case", "catch", "class", "const",
+      "continue", "covariant", "default", "deferred", "do", "dynamic", "else", "enum", "export",
+      "extends", "extension", "external", "factory", "false", "final", "finally", "for",
+      "get", "hide", "if", "implements", "import", "in", "interface", "is", "late", "library",
+      "mixin", "new", "null", "on", "operator", "part", "required", "rethrow", "return", "set",
+      "show", "static", "super", "switch", "sync", "this", "throw", "true", "try", "typedef",
+      "var", "void", "while", "with", "yield",
+    ],
+    literals: ["true", "false", "null"],
+    builtins: [
+      "List", "Map", "Set", "String", "int", "double", "bool", "num", "Object", "Duration",
+      "Future", "Stream", "Iterable", "Queue", "LinkedList", "HashMap", "HashSet",
+      "Comparator", "Math", "BigInt", "print", "identical", "dynamic",
+    ],
+  },
+  racket: {
+    line: [";"],
+    block: ["#|", "|#"],
+    strings: ['"'],
+    keywords: [
+      "define", "lambda", "let", "let*", "letrec", "if", "cond", "else", "begin", "set!",
+      "quote", "quasiquote", "unquote", "unquote-splicing", "and", "or", "not", "when",
+      "unless", "case", "match", "require", "provide", "struct", "define-struct", "let-values",
+      "define-values", "values", "for", "for/list", "for/vector", "in-range", "in-list",
+      "in-vector", "in-naturals", "call-with-values",
+    ],
+    literals: ["#t", "#f", "null", "empty"],
+    builtins: [
+      "display", "displayln", "newline", "car", "cdr", "cons", "list", "vector",
+      "make-vector", "vector-ref", "vector-set!", "string-append", "string-length",
+      "string-ref", "substring", "number->string", "string->number", "map", "filter",
+      "foldl", "foldr", "apply", "error", "void",
+    ],
+  },
+  erlang: {
+    line: ["%"],
+    block: null,
+    strings: ['"', "'"],
+    keywords: [
+      "after", "and", "andalso", "band", "begin", "bnot", "bor", "bsl", "bsr", "bxor", "case",
+      "catch", "cond", "div", "end", "fun", "if", "let", "not", "of", "or", "orelse", "receive",
+      "rem", "try", "when", "xor", "module", "export", "import", "record", "spec", "type",
+      "behaviour", "include", "define", "undef", "ifdef", "ifndef", "endif",
+    ],
+    literals: ["true", "false"],
+    builtins: [
+      "lists", "maps", "io", "string", "tuple", "list", "atom", "integer", "float", "binary",
+      "pid", "port", "reference", "length", "hd", "tl", "element", "setelement",
+    ],
+  },
+  elixir: {
+    line: ["#"],
+    block: null,
+    strings: ['"""', "'''", '"', "'"],
+    keywords: [
+      "def", "defp", "defmodule", "defstruct", "defimpl", "defprotocol", "defmacro",
+      "defmacrop", "defguard", "defguardp", "do", "end", "fn", "case", "cond", "if", "unless",
+      "with", "for", "receive", "try", "rescue", "catch", "after", "else", "when", "and", "or",
+      "not", "in", "true", "false", "nil", "alias", "import", "require", "use", "quote",
+      "unquote", "super", "raise", "throw", "exit", "send", "spawn", "self",
+    ],
+    literals: ["true", "false", "nil"],
+    builtins: [
+      "Enum", "Map", "List", "String", "Keyword", "Stream", "Tuple", "IO", "Agent",
+      "GenServer", "Task", "Process", "__MODULE__", "__DIR__", "__ENV__", "__CALLER__",
+    ],
+  },
+  cangjie: {
+    line: ["//"],
+    block: ["/*", "*/"],
+    strings: ['"""', '"', "'"],
+    keywords: [
+      // 声明
+      "as", "abstract", "class", "const", "enum", "extend", "func", "foreign", "import", "init",
+      "interface", "let", "macro", "main", "mut", "open", "operator", "override", "package",
+      "private", "prop", "protected", "public", "redef", "static", "struct", "super",
+      "synchronized", "this", "This", "type", "unsafe", "where", "quote",
+      // 控制流
+      "break", "case", "catch", "continue", "do", "else", "finally", "for", "if", "match",
+      "return", "spawn", "try", "throw", "while",
+    ],
+    literals: ["true", "false"],
+    builtins: [
+      "Bool", "Rune", "Float16", "Float32", "Float64", "Int8", "Int16", "Int32", "Int64",
+      "IntNative", "UInt8", "UInt16", "UInt32", "UInt64", "UIntNative", "Array", "VArray",
+      "String", "Nothing", "Unit", "println", "print",
+    ],
+  },
+  pythondata: {
+    // 力扣的 Pandas 题：底层就是 Python 3，注释与字符串规则完全一致。
+    line: ["#"],
+    block: null,
+    strings: ['"""', "'''", '"', "'"],
+    keywords: [
+      "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del",
+      "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in",
+      "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
+      "with", "yield",
+    ],
+    literals: ["True", "False", "None", "self", "cls"],
+    builtins: [
+      // Python 内建
+      "abs", "all", "any", "bool", "dict", "enumerate", "filter", "float", "int", "len",
+      "list", "map", "max", "min", "print", "range", "reversed", "set", "sorted", "str",
+      "sum", "tuple", "zip", "isinstance", "type",
+      // pandas / numpy 高频 API —— 数据题里几乎每题都要用
+      "pd", "np", "DataFrame", "Series", "read_csv", "concat", "merge", "groupby",
+      "pivot_table", "apply", "applymap", "agg", "reset_index", "set_index", "sort_values",
+      "dropna", "fillna", "drop_duplicates", "value_counts", "astype", "to_dict", "to_list",
+      "iloc", "loc", "head", "tail", "shape", "columns", "index", "values",
+    ],
   },
 };
 
@@ -279,6 +405,19 @@ const ALIASES = {
   mssql: "sql",
   oraclesql: "sql",
   sql: "sql",
+  // 力扣数据库题的另一套：PostgreSQL 与 sql 词表通用
+  postgresql: "sql",
+  // Pandas 题（力扣 slug 是 `pythondata`）：Python 3 + pandas API
+  pythondata: "pythondata",
+  pandas: "pythondata",
+  // 其余力扣支持但此前缺失的四种
+  dart: "dart",
+  racket: "racket",
+  erlang: "erlang",
+  elixir: "elixir",
+  ex: "elixir",
+  cangjie: "cangjie",
+  cj: "cangjie",
 };
 
 const IDENT_START = /[A-Za-z_$À-ɏ]/;
@@ -294,6 +433,9 @@ export function langConfig(langSlug) {
         keysLower: new Set((cfg.keywords || []).map((s) => s.toLowerCase())),
         litLower: new Set((cfg.literals || []).map((s) => s.toLowerCase())),
         builtinSet: new Set(cfg.builtins || []),
+        // builtinSet 保留原样（补全要按词表里的写法返回），
+        // 但大小写不敏感的语言（SQL）还需要一份小写索引来判归属。
+        builtinLower: new Set((cfg.builtins || []).map((s) => s.toLowerCase())),
       })
     : null;
 }
@@ -427,7 +569,9 @@ export function tokenize(code, langSlug) {
         push(word, "keyword");
       } else if (cfg.caseInsensitive ? cfg.litLower.has(lower) : (cfg.literals || []).includes(word)) {
         push(word, "literal");
-      } else if (cfg.builtinSet.has(word)) {
+      } else if (cfg.caseInsensitive ? cfg.builtinLower.has(lower) : cfg.builtinSet.has(word)) {
+        // SQL 不区分大小写：`COUNT(*)` 与 `count(*)` 都是内置函数。
+        // 只看 builtinSet 的话大写写法会漏成普通文本。
         push(word, "builtin");
       } else {
         push(word, "plain");

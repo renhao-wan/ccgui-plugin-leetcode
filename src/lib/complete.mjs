@@ -65,8 +65,13 @@ export function completionPrefix(text, caret) {
  */
 function vocabularyKind(cfg, label) {
   if (!cfg) return "";
-  if (cfg.builtinSet && cfg.builtinSet.has(label)) return "function";
   const lower = label.toLowerCase();
+  // 大小写不敏感的语言（SQL）要用小写索引判断，否则正文里的 `COUNT`
+  // 明明是个内置函数却会被当成用户变量。
+  const builtinHit = cfg.caseInsensitive
+    ? cfg.builtinLower && cfg.builtinLower.has(lower)
+    : cfg.builtinSet && cfg.builtinSet.has(label);
+  if (builtinHit) return "function";
   if (cfg.keysLower && cfg.keysLower.has(lower)) return "keyword";
   if (cfg.litLower && cfg.litLower.has(lower)) return "literal";
   return "";

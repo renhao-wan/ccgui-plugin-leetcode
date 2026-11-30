@@ -7,6 +7,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { tokenize, langConfig, highlightTokens, highlightSpans } from "../src/lib/highlight.mjs";
+import { completions } from "../src/lib/complete.mjs";
 
 const PY = `class Solution:
     def twoSum(self, nums: List[int], target: int) -> List[int]:
@@ -148,7 +149,62 @@ test("langConfig 别名归一", () => {
   assert.ok(langConfig("go"), "golang 别名 go 应该可用");
   assert.ok(langConfig("C++"), "c++ 别名应该可用");
   assert.ok(langConfig("MYSQL"), "mysql 应该归一成 sql");
-  assert.equal(langConfig("erlang"), null);
+  assert.ok(langConfig("postgresql"), "postgresql 复用 sql 词表");
+  assert.ok(langConfig("pandas"), "pandas 别名归一到 pythondata");
+  assert.equal(langConfig("brainfuck"), null, "没收录的语言才返回 null");
+});
+
+test("力扣 languageList 的 26 种语言全部有词表", () => {
+  // 名单来源：https://leetcode.cn/graphql/ query { languageList { id name } }
+  // 少一种就意味着那种语言的代码只剩文中标识符可补、关键字一个都不给。
+  const LEETCODE = [
+    "cpp", "java", "python", "c", "csharp", "javascript", "ruby", "bash", "swift",
+    "golang", "python3", "scala", "kotlin", "mssql", "oraclesql", "rust", "php",
+    "typescript", "racket", "erlang", "elixir", "dart", "pythondata", "postgresql",
+    "cangjie", "mysql",
+  ];
+  const missing = LEETCODE.filter((s) => !langConfig(s));
+  assert.deepEqual(missing, [], "这些语言没有词表：" + missing.join(" "));
+});
+
+test("新补的七种语言都能切出关键字", () => {
+  const cases = [
+    ["dart", "final x = 1; for (var i = 0; i < 3; i++) { print(x); }", ["for", "var"]],
+    ["racket", "(define (f x) (if (> x 0) x 0))", ["define", "if"]],
+    ["erlang", "f(X) when X > 0 -> case X of 1 -> ok; _ -> no end.", ["when", "case"]],
+    ["elixir", "defmodule A do def f(x), do: case x do 1 -> :ok end end", ["defmodule", "def"]],
+    ["cangjie", "func add(a: Int64, b: Int64): Int64 { return a + b }", ["func", "return"]],
+    ["postgresql", "SELECT id FROM t WHERE x IS NOT NULL;", ["SELECT", "WHERE"]],
+    ["pythondata", "import pandas as pd\ndf = pd.DataFrame()", ["import"]],
+  ];
+  for (const [slug, code, need] of cases) {
+    const kinds = new Map(tokenize(code, slug).map((t) => [t.text, t.type]));
+    for (const w of need) {
+      assert.equal(kinds.get(w), "keyword", slug + " 里 " + w + " 应是关键字");
+    }
+  }
+});
+
+test("SQL 大小写不敏感：COUNT 与 count 都是内置函数", () => {
+  // 漏了这个判定，大写写法会被当成普通文本，补全里也不会出现。
+  for (const code of ["SELECT COUNT(*) FROM t", "select count(*) from t"]) {
+    const bi = tokenize(code, "mysql").filter((t) => t.type === "builtin").map((t) => t.text);
+    assert.equal(bi.length, 1, code + " 应有一个内置函数 token");
+  }
+  const items = completions({ text: "select co", caret: 9, langSlug: "mysql" });
+  assert.ok(items.some((x) => x.label === "count" && x.kind === "function"), "小写 co 应补出内置 count");
+});
+
+test("Pandas 题的 pandas API 归成内置而非普通文本", () => {
+  const toks = tokenize("df.groupby('a').agg('sum')", "pythondata");
+  const bi = toks.filter((t) => t.type === "builtin").map((t) => t.text);
+  assert.ok(bi.includes("groupby"), "groupby 应是内置");
+  assert.ok(bi.includes("agg"), "agg 应是内置");
+});
+
+test("补全在新增语言里能给出关键字", () => {
+  const items = completions({ text: "fu", caret: 2, langSlug: "cangjie" });
+  assert.ok(items.some((x) => x.label === "func"), "仓颉打 fu 应补出 func");
 });
 
 test("highlightTokens 与 tokenize 等价", () => {
